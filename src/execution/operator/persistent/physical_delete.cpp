@@ -9,6 +9,7 @@
 #include "duckdb/storage/table/delete_state.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/accelerator/mutation_recorder.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 
 namespace duckdb {
@@ -70,6 +71,14 @@ SinkResultType PhysicalDelete::Sink(ExecutionContext &context, DataChunk &chunk,
 
 	lock_guard<mutex> delete_guard(g_state.delete_lock);
 	if (!return_chunk && !g_state.has_unique_indexes) {
+		if (MutationRecorder::IsActive(context.client)) {
+			if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
+				vector<PhysicalIndex> watched_columns;
+				if (provider->TryGetWatchedColumns(tableref, watched_columns)) {
+					MutationRecorder::RecordDelete(context.client, tableref, row_ids, chunk.size(), watched_columns);
+				}
+			}
+		}
 		g_state.deleted_count += table.Delete(*l_state.delete_state, context.client, row_ids, chunk.size());
 		return SinkResultType::NEED_MORE_INPUT;
 	}

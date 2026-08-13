@@ -12,6 +12,7 @@
 #include "duckdb/storage/statistics/segment_statistics.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/enums/scan_options.hpp"
+#include "duckdb/storage/table/filtered_scan_consumer.hpp"
 #include "duckdb/storage/table/per_column_metadata_blocks.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/parser/column_list.hpp"
@@ -147,6 +148,32 @@ public:
 	bool CheckZonemapSegments(CollectionScanState &state);
 	void Scan(ScanOptions options, CollectionScanState &state, DataChunk &result);
 	void Scan(CollectionScanState &state, DataChunk &result, TableScanType type);
+	//! Drain the remainder of this row group, invoking consumer for each post-filter vector.
+	//! Does not materialize a DataChunk. Filter columns are advanced via Filter; the consumer
+	//! must Select or Skip every non-filter projected column.
+	FilteredScanConsumerResult ScanFilteredConsumer(ScanOptions options, CollectionScanState &state,
+	                                                const FilteredScanConsumer &consumer);
+	//! Select a projected column for the current vector into `result` (for filtered consumers).
+	void SelectProjectedColumn(TransactionData transaction, CollectionScanState &state, idx_t scan_column_index,
+	                           SelectionVector &sel, idx_t count, Vector &result, UpdateScanType update_type);
+	//! Decode a projected column for the current vector without applying selection (Scan only).
+	//! Returns the scanned row count for this vector. The consumer applies `sel` itself.
+	idx_t ScanProjectedColumn(TransactionData transaction, CollectionScanState &state, idx_t scan_column_index,
+	                          Vector &result, UpdateScanType update_type);
+	//! Decode multiple projected columns for the current vector without applying selection.
+	//! All columns are scanned at the same vector_index so ColumnScanStates stay aligned.
+	//! `results` must point to `column_count` output Vectors. Returns the common scanned row count.
+	idx_t ScanProjectedColumns(TransactionData transaction, CollectionScanState &state,
+	                           const idx_t *scan_column_indices, idx_t column_count, Vector **results,
+	                           UpdateScanType update_type);
+	//! Prototype: decode two DATE (INT32 Bitpacking) columns and write (lhs < rhs) into out_less
+	//! without materializing date Vectors. Returns false if the specialized path cannot run
+	//! (updates, non-bitpacking, multi-segment vector, wrong type); caller must fall back to Scan.
+	//! On success, both column scan states (including validity) are advanced by out_count.
+	bool TryScanPairedDateLess(TransactionData transaction, CollectionScanState &state, idx_t lhs_scan_column_index,
+	                           idx_t rhs_scan_column_index, bool *out_less, idx_t &out_count);
+	//! Skip a projected column for the current vector (for filtered consumers).
+	void SkipProjectedColumn(CollectionScanState &state, idx_t scan_column_index);
 
 	idx_t GetSelVector(ScanOptions options, idx_t vector_idx, SelectionVector &sel_vector, idx_t max_count);
 

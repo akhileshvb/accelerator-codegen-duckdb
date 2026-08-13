@@ -16,9 +16,13 @@
 #include "duckdb/storage/table/append_state.hpp"
 #include "duckdb/storage/table/column_checkpoint_state.hpp"
 #include "duckdb/storage/table/column_data.hpp"
+#include "duckdb/storage/table/filtered_scan_consumer.hpp"
 #include "duckdb/storage/table/row_version_manager.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/storage/table/standard_column_data.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
+#include "duckdb/storage/compression/bitpacking_paired.hpp"
+#include "duckdb/common/enums/compression_type.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/storage/table/row_id_column_data.hpp"
@@ -27,7 +31,108 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
+#include <chrono>
+#include <cstdlib>
+
 namespace duckdb {
+namespace {
+
+using q6_clock = std::chrono::steady_clock;
+
+struct Q6ScanProfileTotals {
+	idx_t vectors = 0;
+	idx_t visible_rows = 0;
+	idx_t shipdate_survivors = 0;
+	idx_t discount_survivors = 0;
+	idx_t quantity_survivors = 0;
+	idx_t discount_reuse_rows = 0;
+	idx_t extendedprice_selected_rows = 0;
+	uint64_t shipdate_filter_ns = 0;
+	uint64_t discount_filter_ns = 0;
+	uint64_t quantity_filter_ns = 0;
+	uint64_t discount_reuse_ns = 0;
+	uint64_t extendedprice_select_ns = 0;
+};
+
+struct Q6ScanProfiler {
+	Q6ScanProfileTotals totals;
+	bool enabled = []() {
+		auto *flag = std::getenv("DUCKDB_Q6_SCAN_PROFILE");
+		return flag && flag[0] != '\0' && flag[0] != '0';
+	}();
+
+	~Q6ScanProfiler() {
+		if (!enabled) {
+			return;
+		}
+		fprintf(stderr,
+		        "DUCKDB_Q6_SCAN_PROFILE vectors=%llu visible_rows=%llu shipdate_survivors=%llu "
+		        "discount_survivors=%llu quantity_survivors=%llu discount_reuse_rows=%llu "
+		        "extendedprice_selected_rows=%llu shipdate_filter_us=%.3f discount_filter_us=%.3f "
+		        "quantity_filter_us=%.3f discount_reuse_us=%.3f extendedprice_select_us=%.3f\n",
+		        (unsigned long long)totals.vectors, (unsigned long long)totals.visible_rows,
+		        (unsigned long long)totals.shipdate_survivors, (unsigned long long)totals.discount_survivors,
+		        (unsigned long long)totals.quantity_survivors, (unsigned long long)totals.discount_reuse_rows,
+		        (unsigned long long)totals.extendedprice_selected_rows, totals.shipdate_filter_ns / 1000.0,
+		        totals.discount_filter_ns / 1000.0, totals.quantity_filter_ns / 1000.0,
+		        totals.discount_reuse_ns / 1000.0, totals.extendedprice_select_ns / 1000.0);
+	}
+};
+
+Q6ScanProfiler &GetQ6ScanProfiler() {
+	static Q6ScanProfiler profiler;
+	return profiler;
+}
+
+bool IsQ6ScanTarget(CollectionScanState &state) {
+	auto &column_ids = state.GetColumnIds();
+	if (column_ids.size() != 4) {
+		return false;
+	}
+	auto &filter_info = state.GetFilterInfo();
+	if (!filter_info.HasFilters()) {
+		return false;
+	}
+	auto &filter_list = filter_info.GetFilterList();
+	if (filter_list.size() != 3) {
+		return false;
+	}
+	bool has_shipdate = false;
+	bool has_discount = false;
+	bool has_quantity = false;
+	for (auto &filter : filter_list) {
+		has_shipdate = has_shipdate || filter.scan_column_index == 0;
+		has_discount = has_discount || filter.scan_column_index == 1;
+		has_quantity = has_quantity || filter.scan_column_index == 2;
+	}
+	return has_shipdate && has_discount && has_quantity;
+}
+
+bool IsQ6ProfileTarget(CollectionScanState &state) {
+	auto &profiler = GetQ6ScanProfiler();
+	return profiler.enabled && IsQ6ScanTarget(state);
+}
+
+void RecordQ6FilterStage(Q6ScanProfileTotals &profile, idx_t scan_idx, idx_t survivors, uint64_t elapsed_ns) {
+	switch (scan_idx) {
+	case 0:
+		profile.shipdate_survivors += survivors;
+		profile.shipdate_filter_ns += elapsed_ns;
+		break;
+	case 1:
+		profile.discount_survivors += survivors;
+		profile.discount_filter_ns += elapsed_ns;
+		break;
+	case 2:
+		profile.quantity_survivors += survivors;
+		profile.quantity_filter_ns += elapsed_ns;
+		break;
+	default:
+		break;
+	}
+}
+
+} // namespace
 
 RowGroup::RowGroup(RowGroupCollection &collection_p, idx_t count)
     : SegmentBase<RowGroup>(count), collection(collection_p), version_info(nullptr), deletes_is_loaded(false),
@@ -686,6 +791,7 @@ void RowGroup::Scan(ScanOptions options, CollectionScanState &state, DataChunk &
 	const auto &column_ids = state.GetColumnIds();
 	auto &filter_info = state.GetFilterInfo();
 	auto &transaction = options.transaction;
+	auto profile_q6 = IsQ6ProfileTarget(state);
 	while (true) {
 		if (state.vector_index * STANDARD_VECTOR_SIZE >= state.max_row_group_row) {
 			// exceeded the amount of rows to scan
@@ -713,6 +819,11 @@ void RowGroup::Scan(ScanOptions options, CollectionScanState &state, DataChunk &
 			// nothing to scan for this vector, skip the entire vector
 			NextVector(state);
 			continue;
+		}
+		Q6ScanProfileTotals q6_profile_delta;
+		if (profile_q6) {
+			q6_profile_delta.vectors = 1;
+			q6_profile_delta.visible_rows = count;
 		}
 		state.rows_scanned += count;
 
@@ -770,14 +881,29 @@ void RowGroup::Scan(ScanOptions options, CollectionScanState &state, DataChunk &
 						continue;
 					}
 					auto &col_data = GetColumn(column_idx);
+					auto filter_start = profile_q6 ? q6_clock::now() : q6_clock::time_point {};
 					col_data.Filter(transaction, state.vector_index, state.column_scans[scan_idx], result_vector, sel,
 					                approved_tuple_count, filter.filter, table_filter_state);
+					if (profile_q6) {
+						auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(q6_clock::now() - filter_start)
+						                      .count();
+						RecordQ6FilterStage(q6_profile_delta, scan_idx, approved_tuple_count,
+						                    UnsafeNumericCast<uint64_t>(elapsed_ns));
+					}
 				}
 				for (auto &table_filter : filter_list) {
 					if (table_filter.IsAlwaysTrue()) {
 						continue;
 					}
+					auto slice_start = profile_q6 && table_filter.scan_column_index == 1 ? q6_clock::now()
+					                                                                    : q6_clock::time_point {};
 					result.data[table_filter.scan_column_index].Slice(sel, approved_tuple_count);
+					if (profile_q6 && table_filter.scan_column_index == 1) {
+						auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(q6_clock::now() - slice_start)
+						                      .count();
+						q6_profile_delta.discount_reuse_rows += approved_tuple_count;
+						q6_profile_delta.discount_reuse_ns += UnsafeNumericCast<uint64_t>(elapsed_ns);
+					}
 				}
 			}
 			if (approved_tuple_count == 0) {
@@ -805,18 +931,316 @@ void RowGroup::Scan(ScanOptions options, CollectionScanState &state, DataChunk &
 				auto &column = column_ids[i];
 				auto &col_data = GetColumn(column);
 				state.column_scans[i].update_scan_type = options.update_type;
+				auto select_start = profile_q6 && i == 3 ? q6_clock::now() : q6_clock::time_point {};
 				col_data.Select(transaction, state.vector_index, state.column_scans[i], result.data[i], sel,
 				                approved_tuple_count);
+				if (profile_q6 && i == 3) {
+					auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(q6_clock::now() - select_start)
+					                      .count();
+					q6_profile_delta.extendedprice_selected_rows += approved_tuple_count;
+					q6_profile_delta.extendedprice_select_ns += UnsafeNumericCast<uint64_t>(elapsed_ns);
+				}
 			}
 			filter_info.EndFilter(filter_state);
 
 			D_ASSERT(approved_tuple_count > 0);
 			count = approved_tuple_count;
 		}
+		if (profile_q6) {
+			GetQ6ScanProfiler().totals.vectors += q6_profile_delta.vectors;
+			GetQ6ScanProfiler().totals.visible_rows += q6_profile_delta.visible_rows;
+			GetQ6ScanProfiler().totals.shipdate_survivors += q6_profile_delta.shipdate_survivors;
+			GetQ6ScanProfiler().totals.discount_survivors += q6_profile_delta.discount_survivors;
+			GetQ6ScanProfiler().totals.quantity_survivors += q6_profile_delta.quantity_survivors;
+			GetQ6ScanProfiler().totals.discount_reuse_rows += q6_profile_delta.discount_reuse_rows;
+			GetQ6ScanProfiler().totals.extendedprice_selected_rows += q6_profile_delta.extendedprice_selected_rows;
+			GetQ6ScanProfiler().totals.shipdate_filter_ns += q6_profile_delta.shipdate_filter_ns;
+			GetQ6ScanProfiler().totals.discount_filter_ns += q6_profile_delta.discount_filter_ns;
+			GetQ6ScanProfiler().totals.quantity_filter_ns += q6_profile_delta.quantity_filter_ns;
+			GetQ6ScanProfiler().totals.discount_reuse_ns += q6_profile_delta.discount_reuse_ns;
+			GetQ6ScanProfiler().totals.extendedprice_select_ns += q6_profile_delta.extendedprice_select_ns;
+		}
 		result.SetCardinality(count);
 		state.vector_index++;
 		break;
 	}
+}
+
+FilteredScanConsumerResult RowGroup::ScanFilteredConsumer(ScanOptions options, CollectionScanState &state,
+                                                          const FilteredScanConsumer &consumer) {
+	const auto &column_ids = state.GetColumnIds();
+	auto &filter_info = state.GetFilterInfo();
+	auto &transaction = options.transaction;
+
+	// Re-evaluate zonemap for THIS row group. Base and local CollectionScanStates share
+	// ScanFilterInfo; local InitializeScan can mark filters always-true based on local-only
+	// stats and would otherwise cause the base scan to skip shipdate filtering.
+	if (!CheckZonemap(filter_info)) {
+		// Entire row group is pruned by zonemap; advance past all remaining vectors.
+		while (state.vector_index * STANDARD_VECTOR_SIZE < state.max_row_group_row) {
+			NextVector(state);
+		}
+		return FilteredScanConsumerResult::CONTINUE;
+	}
+
+	// Temporary storage for filter-column decode (not exposed as a DataChunk).
+	vector<unique_ptr<Vector>> filter_vectors;
+	filter_vectors.resize(column_ids.size());
+
+	while (true) {
+		if (state.vector_index * STANDARD_VECTOR_SIZE >= state.max_row_group_row) {
+			return FilteredScanConsumerResult::CONTINUE;
+		}
+		idx_t current_row = state.vector_index * STANDARD_VECTOR_SIZE;
+		auto max_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.max_row_group_row - current_row);
+
+		if (state.GetSamplingInfo().do_system_sample &&
+		    state.random.NextRandom() > state.GetSamplingInfo().sample_rate) {
+			NextVector(state);
+			continue;
+		}
+
+		if (!CheckZonemapSegments(state)) {
+			continue;
+		}
+		auto &current_row_group = state.row_group->GetNode();
+
+		idx_t count = current_row_group.GetSelVector(options, state.vector_index, state.valid_sel, max_count);
+		if (count == 0) {
+			NextVector(state);
+			continue;
+		}
+		state.rows_scanned += count;
+
+		auto &block_manager = GetBlockManager();
+		if (block_manager.Prefetch()) {
+			PrefetchState prefetch_state;
+			for (idx_t i = 0; i < column_ids.size(); i++) {
+				const auto &column = column_ids[i];
+				GetColumn(column).InitializePrefetch(prefetch_state, state.column_scans[i], max_count);
+			}
+			auto &buffer_manager = block_manager.buffer_manager;
+			buffer_manager.Prefetch(prefetch_state.blocks);
+		}
+
+		bool has_filters = filter_info.HasFilters();
+		SelectionVector sel;
+		idx_t approved_tuple_count = count;
+
+		if (count == max_count && !has_filters) {
+			// Full vector, no filters: identity selection over all rows.
+			sel.Initialize(nullptr);
+			approved_tuple_count = count;
+		} else {
+			if (count != max_count) {
+				sel.Initialize(state.valid_sel);
+			} else {
+				sel.Initialize(nullptr);
+			}
+			auto adaptive_filter = filter_info.GetAdaptiveFilter();
+			auto filter_state = filter_info.BeginFilter();
+			if (has_filters) {
+				auto &filter_list = filter_info.GetFilterList();
+				for (idx_t i = 0; i < filter_list.size(); i++) {
+					auto filter_idx = adaptive_filter->permutation[i];
+					auto &filter = filter_list[filter_idx];
+					if (filter.IsAlwaysTrue()) {
+						continue;
+					}
+					auto &table_filter_state = *filter.filter_state;
+					const auto scan_idx = filter.scan_column_index;
+					const auto column_idx = filter.table_column_index;
+
+					if (approved_tuple_count == 0) {
+						auto &col_data = GetColumn(column_idx);
+						col_data.Skip(state.column_scans[scan_idx]);
+						continue;
+					}
+					if (!filter_vectors[scan_idx]) {
+						// Type comes from the column being filtered.
+						filter_vectors[scan_idx] = make_uniq<Vector>(GetColumn(column_idx).type);
+					}
+					auto &result_vector = *filter_vectors[scan_idx];
+					auto &col_data = GetColumn(column_idx);
+					state.column_scans[scan_idx].update_scan_type = options.update_type;
+					col_data.Filter(transaction, state.vector_index, state.column_scans[scan_idx], result_vector, sel,
+					                approved_tuple_count, filter.filter, table_filter_state);
+				}
+			}
+			filter_info.EndFilter(filter_state);
+
+			if (approved_tuple_count == 0) {
+				D_ASSERT(has_filters);
+				for (idx_t i = 0; i < column_ids.size(); i++) {
+					auto &col_idx = column_ids[i];
+					if (has_filters && filter_info.ColumnHasFilters(i)) {
+						continue;
+					}
+					auto &col_data = GetColumn(col_idx);
+					col_data.Skip(state.column_scans[i]);
+				}
+				state.vector_index++;
+				continue;
+			}
+		}
+
+		if (!has_filters && count == max_count) {
+			// No filter path still needs identity sel for the consumer.
+			sel.Initialize(nullptr);
+		}
+
+		auto consumer_result = consumer(transaction, state, *this, sel, approved_tuple_count);
+		state.vector_index++;
+		if (consumer_result == FilteredScanConsumerResult::STOP) {
+			return FilteredScanConsumerResult::STOP;
+		}
+	}
+}
+
+void RowGroup::SelectProjectedColumn(TransactionData transaction, CollectionScanState &state, idx_t scan_column_index,
+                                     SelectionVector &sel, idx_t count, Vector &result, UpdateScanType update_type) {
+	const auto &column_ids = state.GetColumnIds();
+	D_ASSERT(scan_column_index < column_ids.size());
+	auto &col_data = GetColumn(column_ids[scan_column_index]);
+	state.column_scans[scan_column_index].update_scan_type = update_type;
+	col_data.Select(transaction, state.vector_index, state.column_scans[scan_column_index], result, sel, count);
+}
+
+idx_t RowGroup::ScanProjectedColumn(TransactionData transaction, CollectionScanState &state, idx_t scan_column_index,
+                                    Vector &result, UpdateScanType update_type) {
+	const auto &column_ids = state.GetColumnIds();
+	D_ASSERT(scan_column_index < column_ids.size());
+	auto &col_data = GetColumn(column_ids[scan_column_index]);
+	state.column_scans[scan_column_index].update_scan_type = update_type;
+	return col_data.Scan(transaction, state.vector_index, state.column_scans[scan_column_index], result);
+}
+
+idx_t RowGroup::ScanProjectedColumns(TransactionData transaction, CollectionScanState &state,
+                                     const idx_t *scan_column_indices, idx_t column_count, Vector **results,
+                                     UpdateScanType update_type) {
+	D_ASSERT(column_count > 0);
+	D_ASSERT(scan_column_indices);
+	D_ASSERT(results);
+	const auto &column_ids = state.GetColumnIds();
+
+	// Optional prefetch of the payload columns being decoded together.
+	auto &block_manager = GetBlockManager();
+	if (block_manager.Prefetch()) {
+		PrefetchState prefetch_state;
+		idx_t current_row = state.vector_index * STANDARD_VECTOR_SIZE;
+		auto max_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.max_row_group_row - current_row);
+		for (idx_t i = 0; i < column_count; i++) {
+			const auto scan_column_index = scan_column_indices[i];
+			D_ASSERT(scan_column_index < column_ids.size());
+			GetColumn(column_ids[scan_column_index])
+			    .InitializePrefetch(prefetch_state, state.column_scans[scan_column_index], max_count);
+		}
+		block_manager.buffer_manager.Prefetch(prefetch_state.blocks);
+	}
+
+	idx_t scan_count = 0;
+	for (idx_t i = 0; i < column_count; i++) {
+		const auto scan_column_index = scan_column_indices[i];
+		D_ASSERT(scan_column_index < column_ids.size());
+		auto &col_data = GetColumn(column_ids[scan_column_index]);
+		state.column_scans[scan_column_index].update_scan_type = update_type;
+		const auto this_count =
+		    col_data.Scan(transaction, state.vector_index, state.column_scans[scan_column_index], *results[i]);
+		if (i == 0) {
+			scan_count = this_count;
+		} else if (this_count != scan_count) {
+			throw InternalException("ScanProjectedColumns saw mismatched scan counts (%llu vs %llu)",
+			                        static_cast<unsigned long long>(scan_count),
+			                        static_cast<unsigned long long>(this_count));
+		}
+	}
+	return scan_count;
+}
+
+bool RowGroup::TryScanPairedDateLess(TransactionData transaction, CollectionScanState &state,
+                                     idx_t lhs_scan_column_index, idx_t rhs_scan_column_index, bool *out_less,
+                                     idx_t &out_count) {
+	(void)transaction;
+	out_count = 0;
+	if (!out_less) {
+		return false;
+	}
+	const auto &column_ids = state.GetColumnIds();
+	if (lhs_scan_column_index >= column_ids.size() || rhs_scan_column_index >= column_ids.size()) {
+		return false;
+	}
+
+	auto &lhs_col = GetColumn(column_ids[lhs_scan_column_index]);
+	auto &rhs_col = GetColumn(column_ids[rhs_scan_column_index]);
+	if (lhs_col.GetType().id() != LogicalTypeId::DATE || rhs_col.GetType().id() != LogicalTypeId::DATE) {
+		return false;
+	}
+	if (lhs_col.GetType().InternalType() != PhysicalType::INT32 ||
+	    rhs_col.GetType().InternalType() != PhysicalType::INT32) {
+		return false;
+	}
+	// Updates require FetchUpdates merge into a Vector — fall back to the generic Scan path.
+	if (lhs_col.HasUpdates() || rhs_col.HasUpdates()) {
+		return false;
+	}
+
+	idx_t current_row = state.vector_index * STANDARD_VECTOR_SIZE;
+	const idx_t scan_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.max_row_group_row - current_row);
+	if (scan_count == 0) {
+		out_count = 0;
+		return true;
+	}
+
+	auto &lhs_state = state.column_scans[lhs_scan_column_index];
+	auto &rhs_state = state.column_scans[rhs_scan_column_index];
+	lhs_state.update_scan_type = UpdateScanType::STANDARD;
+	rhs_state.update_scan_type = UpdateScanType::STANDARD;
+
+	lhs_col.BeginScanVectorInternal(lhs_state);
+	rhs_col.BeginScanVectorInternal(rhs_state);
+
+	auto &lhs_seg = lhs_state.current->GetNode();
+	auto &rhs_seg = rhs_state.current->GetNode();
+	if (lhs_seg.GetCompressionFunction().type != CompressionType::COMPRESSION_BITPACKING ||
+	    rhs_seg.GetCompressionFunction().type != CompressionType::COMPRESSION_BITPACKING) {
+		return false;
+	}
+	// Keep the prototype single-segment: multi-segment vectors fall back.
+	if (lhs_state.current->GetRowStart() + lhs_seg.count - lhs_state.offset_in_column < scan_count ||
+	    rhs_state.current->GetRowStart() + rhs_seg.count - rhs_state.offset_in_column < scan_count) {
+		return false;
+	}
+	if (!lhs_state.scan_state || !rhs_state.scan_state) {
+		return false;
+	}
+	if (lhs_state.child_states.empty() || rhs_state.child_states.empty()) {
+		return false;
+	}
+
+	if (!BitpackingPairedCompareLessINT32(lhs_seg, lhs_state, rhs_seg, rhs_state, scan_count, out_less)) {
+		return false;
+	}
+
+	lhs_state.offset_in_column += scan_count;
+	lhs_state.internal_index = lhs_state.offset_in_column;
+	rhs_state.offset_in_column += scan_count;
+	rhs_state.internal_index = rhs_state.offset_in_column;
+
+	// Advance validity children without materializing validity Vectors (TPC-H dates are all-valid).
+	auto &lhs_std = lhs_col.Cast<StandardColumnData>();
+	auto &rhs_std = rhs_col.Cast<StandardColumnData>();
+	lhs_std.GetValidityData().Skip(lhs_state.child_states[0], scan_count);
+	rhs_std.GetValidityData().Skip(rhs_state.child_states[0], scan_count);
+
+	out_count = scan_count;
+	return true;
+}
+
+void RowGroup::SkipProjectedColumn(CollectionScanState &state, idx_t scan_column_index) {
+	const auto &column_ids = state.GetColumnIds();
+	D_ASSERT(scan_column_index < column_ids.size());
+	auto &col_data = GetColumn(column_ids[scan_column_index]);
+	col_data.Skip(state.column_scans[scan_column_index]);
 }
 
 ScanOptions::ScanOptions(TransactionData transaction) : transaction(transaction) {

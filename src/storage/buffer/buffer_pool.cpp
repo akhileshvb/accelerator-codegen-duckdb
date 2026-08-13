@@ -314,6 +314,18 @@ idx_t BufferPool::GetUsedMemory(bool flush) const {
 	return memory_usage.GetUsedMemory(flush ? MemoryUsageCaches::FLUSH : MemoryUsageCaches::NO_FLUSH);
 }
 
+idx_t BufferPool::GetHashTableMemory() const {
+	return memory_usage.GetHashTableMemory();
+}
+
+idx_t BufferPool::GetPeakHashTableMemory() const {
+	return memory_usage.GetPeakHashTableMemory();
+}
+
+void BufferPool::ResetPeakHashTableMemory() {
+	memory_usage.ResetPeakHashTableMemory();
+}
+
 idx_t BufferPool::GetMaxMemory() const {
 	return maximum_memory;
 }
@@ -533,6 +545,21 @@ BufferPool::MemoryUsage::MemoryUsage() {
 			v = 0;
 		}
 	}
+	hash_table_usage = 0;
+	peak_hash_table_memory = 0;
+}
+
+idx_t BufferPool::MemoryUsage::GetHashTableMemory() const {
+	auto used = hash_table_usage.load(std::memory_order_relaxed);
+	return used > 0 ? static_cast<idx_t>(used) : 0;
+}
+
+idx_t BufferPool::MemoryUsage::GetPeakHashTableMemory() const {
+	return peak_hash_table_memory.load(std::memory_order_relaxed);
+}
+
+void BufferPool::MemoryUsage::ResetPeakHashTableMemory() {
+	peak_hash_table_memory.store(GetHashTableMemory(), std::memory_order_relaxed);
 }
 
 void BufferPool::MemoryUsage::UpdateUsedMemory(MemoryTag tag, int64_t size) {
@@ -560,6 +587,18 @@ void BufferPool::MemoryUsage::UpdateUsedMemory(MemoryTag tag, int64_t size) {
 		// update global counter
 		memory_usage[tag_idx].fetch_add(size, std::memory_order_relaxed);
 		memory_usage[TOTAL_MEMORY_USAGE_INDEX].fetch_add(size, std::memory_order_relaxed);
+	}
+
+	// Track exact HASH_TABLE usage + per-query peak (independent of cache lag).
+	if (tag == MemoryTag::HASH_TABLE) {
+		auto current = hash_table_usage.fetch_add(size, std::memory_order_relaxed) + size;
+		if (current > 0) {
+			auto current_u = static_cast<idx_t>(current);
+			auto peak = peak_hash_table_memory.load(std::memory_order_relaxed);
+			while (current_u > peak &&
+			       !peak_hash_table_memory.compare_exchange_weak(peak, current_u, std::memory_order_relaxed)) {
+			}
+		}
 	}
 }
 

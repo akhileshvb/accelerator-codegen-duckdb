@@ -62,6 +62,9 @@ public:
 	}
 	virtual void TransactionBegin(MetaTransaction &transaction, ClientContext &context) {
 	}
+	//! Called before storage commit makes transaction writes visible to other connections.
+	virtual void TransactionPreCommit(MetaTransaction &transaction, ClientContext &context) {
+	}
 	virtual void TransactionCommit(MetaTransaction &transaction, ClientContext &context) {
 	}
 	virtual void TransactionRollback(MetaTransaction &transaction, ClientContext &context) {

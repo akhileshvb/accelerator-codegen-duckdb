@@ -12,6 +12,7 @@
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/storage/table/update_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/accelerator/mutation_recorder.hpp"
 
 namespace duckdb {
 
@@ -138,6 +139,15 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 			}
 		}
 		auto &update_state = l_state.GetUpdateState(table, tableref, context.client);
+		if (MutationRecorder::IsActive(context.client)) {
+			if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
+				vector<PhysicalIndex> old_columns;
+				if (provider->TryGetUpdateOldColumns(tableref, columns, old_columns)) {
+					MutationRecorder::RecordUpdate(context.client, tableref, row_ids, columns, update_chunk,
+					                               old_columns);
+				}
+			}
+		}
 		table.Update(update_state, context.client, row_ids, columns, update_chunk);
 
 		if (return_chunk) {

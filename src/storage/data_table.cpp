@@ -308,6 +308,16 @@ void DataTable::Scan(DuckTransaction &transaction, DataChunk &result, TableScanS
 	local_storage.Scan(state.local_state, state.GetColumnIds(), result);
 }
 
+FilteredScanConsumerResult DataTable::ScanFilteredConsumer(DuckTransaction &transaction, TableScanState &state,
+                                                           const FilteredScanConsumer &consumer) {
+	auto base_result = state.table_state.ScanFilteredConsumer(transaction, consumer);
+	if (base_result == FilteredScanConsumerResult::STOP) {
+		return FilteredScanConsumerResult::STOP;
+	}
+	// Transaction-local inserts/updates use the same filters and consumer.
+	return state.local_state.ScanFilteredConsumer(transaction, consumer);
+}
+
 bool DataTable::CreateIndexScan(TableScanState &state, DataChunk &result) {
 	return state.table_state.Scan(result, TableScanType::TABLE_SCAN_OMIT_PERMANENTLY_DELETED);
 }

@@ -14,6 +14,7 @@
 #include "duckdb/storage/table/row_group_reorderer.hpp"
 #include "duckdb/common/random_engine.hpp"
 #include "duckdb/storage/table/segment_lock.hpp"
+#include "duckdb/storage/table/filtered_scan_consumer.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/parser/parsed_data/sample_options.hpp"
 #include "duckdb/storage/storage_index.hpp"
@@ -263,6 +264,9 @@ public:
 	optional_ptr<SegmentNode<RowGroup>> GetRootSegment() const;
 	bool Scan(DuckTransaction &transaction, DataChunk &result);
 	bool Scan(DataChunk &result, TableScanType type, optional_ptr<SegmentLock> l = nullptr);
+	//! Drain all remaining row groups, invoking consumer for each post-filter vector.
+	FilteredScanConsumerResult ScanFilteredConsumer(DuckTransaction &transaction,
+	                                                const FilteredScanConsumer &consumer);
 
 private:
 	TableScanState &parent;

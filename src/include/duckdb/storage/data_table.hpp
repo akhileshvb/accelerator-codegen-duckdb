@@ -95,6 +95,11 @@ public:
 	//! Returns true if all pushed down filters were executed during data fetching
 	void Scan(DuckTransaction &transaction, DataChunk &result, TableScanState &state);
 
+	//! Drain base + transaction-local storage with filters applied once, invoking consumer
+	//! for each qualifying vector instead of materializing DataChunks.
+	FilteredScanConsumerResult ScanFilteredConsumer(DuckTransaction &transaction, TableScanState &state,
+	                                                const FilteredScanConsumer &consumer);
+
 	//! Fetch data from the specific row identifiers from the base table
 	void Fetch(DuckTransaction &transaction, DataChunk &result, const vector<StorageIndex> &column_ids,
 	           const Vector &row_ids, idx_t fetch_count, ColumnFetchState &state);

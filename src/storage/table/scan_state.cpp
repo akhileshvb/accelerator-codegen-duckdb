@@ -264,6 +264,37 @@ bool CollectionScanState::Scan(DataChunk &result, TableScanType type, optional_p
 	return false;
 }
 
+FilteredScanConsumerResult CollectionScanState::ScanFilteredConsumer(DuckTransaction &transaction,
+                                                                      const FilteredScanConsumer &consumer) {
+	while (row_group) {
+		TransactionData transaction_data(transaction);
+		ScanOptions options(transaction_data);
+		auto result = row_group->GetNode().ScanFilteredConsumer(options, *this, consumer);
+		if (result == FilteredScanConsumerResult::STOP) {
+			return FilteredScanConsumerResult::STOP;
+		}
+		// Finished this row group; advance to the next.
+		if (max_row <= row_group->GetRowStart() + row_group->GetNode().count) {
+			row_group = nullptr;
+			return FilteredScanConsumerResult::CONTINUE;
+		}
+		do {
+			row_group = GetNextRowGroup(*row_group).get();
+			if (row_group) {
+				if (row_group->GetRowStart() >= max_row) {
+					row_group = nullptr;
+					break;
+				}
+				bool scan_row_group = row_group->GetNode().InitializeScan(*this, *row_group);
+				if (scan_row_group) {
+					break;
+				}
+			}
+		} while (row_group);
+	}
+	return FilteredScanConsumerResult::CONTINUE;
+}
+
 PrefetchState::~PrefetchState() {
 }
 

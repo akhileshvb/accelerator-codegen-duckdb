@@ -49,6 +49,9 @@ void TransactionContext::Commit() {
 	}
 	auto transaction = std::move(current_transaction);
 	ClearTransaction();
+	for (auto &state : context.registered_state->States()) {
+		state->TransactionPreCommit(*transaction, context);
+	}
 	auto error = transaction->Commit();
 	// Notify any registered state of transaction commit
 	if (error.HasError()) {

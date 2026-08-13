@@ -61,6 +61,13 @@ public:
 
 	idx_t GetUsedMemory(bool flush = true) const;
 
+	//! Exact HASH_TABLE tag usage tracked independently of the cached counters.
+	idx_t GetHashTableMemory() const;
+	//! Peak HASH_TABLE usage observed since the last ResetPeakHashTableMemory().
+	idx_t GetPeakHashTableMemory() const;
+	//! Reset the HASH_TABLE peak to the current HASH_TABLE usage (call at query start).
+	void ResetPeakHashTableMemory();
+
 	idx_t GetMaxMemory() const;
 
 	virtual idx_t GetQueryMaxMemory() const;
@@ -160,6 +167,14 @@ protected:
 		}
 
 		void UpdateUsedMemory(MemoryTag tag, int64_t size);
+
+		//! Dedicated exact counter for HASH_TABLE (avoids cache lag when reporting peaks).
+		atomic<int64_t> hash_table_usage;
+		atomic<idx_t> peak_hash_table_memory;
+
+		idx_t GetHashTableMemory() const;
+		idx_t GetPeakHashTableMemory() const;
+		void ResetPeakHashTableMemory();
 	};
 
 	//! The lock for changing the memory limit

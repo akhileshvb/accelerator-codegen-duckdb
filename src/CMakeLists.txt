@@ -70,6 +70,7 @@ add_subdirectory(parallel)
 add_subdirectory(storage)
 add_subdirectory(transaction)
 add_subdirectory(verification)
+add_subdirectory(accelerator)
 
 set(DUCKDB_LINK_LIBS
     duckdb_fsst

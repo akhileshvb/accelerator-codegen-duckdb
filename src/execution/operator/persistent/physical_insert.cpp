@@ -16,6 +16,7 @@
 #include "duckdb/common/types/conflict_manager.hpp"
 #include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/accelerator/mutation_recorder.hpp"
 #include "duckdb/storage/table/append_state.hpp"
 #include "duckdb/storage/table/update_state.hpp"
 #include "duckdb/function/create_sort_key.hpp"
@@ -633,6 +634,14 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 			gstate.return_collection.Append(insert_chunk);
 		}
 		storage.LocalAppend(table, context.client, insert_chunk, bound_constraints);
+		if (MutationRecorder::IsActive(context.client)) {
+			if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
+				vector<PhysicalIndex> watched_columns;
+				if (provider->TryGetWatchedColumns(table, watched_columns)) {
+					MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
+				}
+			}
+		}
 		if (action_type == OnConflictAction::UPDATE && lstate.update_chunk.size() != 0) {
 			(void)HandleInsertConflicts<true>(table, context, lstate, gstate, lstate.update_chunk, *this);
 			(void)HandleInsertConflicts<false>(table, context, lstate, gstate, lstate.update_chunk, *this);
@@ -666,6 +675,14 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 	auto new_row_group = collection.Append(insert_chunk, lstate.local_append_state);
 	if (new_row_group) {
 		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
+	}
+	if (MutationRecorder::IsActive(context.client)) {
+		if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
+			vector<PhysicalIndex> watched_columns;
+			if (provider->TryGetWatchedColumns(table, watched_columns)) {
+				MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
+			}
+		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

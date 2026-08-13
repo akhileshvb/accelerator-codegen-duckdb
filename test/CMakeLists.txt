@@ -10,6 +10,7 @@ add_definitions(-DDUCKDB_MINOR_VERSION=${DUCKDB_MINOR_VERSION})
 add_definitions(-DDUCKDB_PATCH_VERSION=${DUCKDB_PATCH_VERSION})
 
 if(${ENABLE_UNITTEST_CPP_TESTS})
+  add_subdirectory(accelerator)
   add_subdirectory(api)
   add_subdirectory(appender)
   add_subdirectory(arrow)

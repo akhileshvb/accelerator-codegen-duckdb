@@ -14,6 +14,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/profiling_utils.hpp"
 #include "duckdb/main/profiling_info.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
 #include "yyjson.hpp"
 #include "yyjson_utils.hpp"
@@ -849,6 +850,10 @@ string QueryProfiler::ToJSON() const {
 	auto &settings = root->GetProfilingInfo();
 
 	settings.WriteMetricsToJSON(json_holder.doc, result_obj);
+
+	// Peak MemoryTag::HASH_TABLE bytes observed during this query (reset at query begin).
+	yyjson_mut_obj_add_uint(json_holder.doc, result_obj, "peak_hash_table_memory",
+	                        BufferManager::GetBufferManager(context).GetBufferPool().GetPeakHashTableMemory());
 
 	// recursively print the physical operator tree
 	auto children_list = yyjson_mut_arr(json_holder.doc);

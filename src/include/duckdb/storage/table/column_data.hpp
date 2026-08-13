@@ -55,6 +55,7 @@ enum class ColumnDataType { MAIN_TABLE, INITIAL_TRANSACTION_LOCAL, TRANSACTION_L
 
 class ColumnData : public enable_shared_from_this<ColumnData> {
 	friend class ColumnDataCheckpointer;
+	friend class RowGroup;
 
 public:
 	ColumnData(BlockManager &block_manager, DataTableInfo &info, idx_t column_index, LogicalType type,

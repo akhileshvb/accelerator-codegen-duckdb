@@ -10,12 +10,16 @@
 #include "duckdb/function/compression_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/compression/bitpacking.hpp"
+#include "duckdb/storage/compression/bitpacking_paired.hpp"
 #include "duckdb/storage/table/column_data_checkpointer.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 
+#include <cstdlib>
 #include <functional>
 
 namespace duckdb {
@@ -41,6 +45,14 @@ static bitpacking_metadata_t DecodeMeta(bitpacking_metadata_encoded_t *metadata_
 	metadata.mode = static_cast<BitpackingMode>((*metadata_encoded >> 24) & 0xFF);
 	metadata.offset = *metadata_encoded & 0x00FFFFFF;
 	return metadata;
+}
+
+static bool BitpackingNativeFilterEnabled() {
+	static bool enabled = []() {
+		auto env_value = std::getenv("DUCKDB_BITPACKING_NATIVE_FILTER");
+		return env_value && env_value[0] != '\0' && env_value[0] != '0';
+	}();
+	return enabled;
 }
 
 struct EmptyBitpackingWriter {
@@ -867,6 +879,270 @@ void BitpackingScan(ColumnSegment &segment, ColumnScanState &state, idx_t scan_c
 	BitpackingScanPartial<T>(segment, state, scan_count, result, 0);
 }
 
+//! Decode `scan_count` bitpacked values into a raw buffer (no Vector).
+template <class T, class T_S = typename MakeSigned<T>::type, class T_U = typename MakeUnsigned<T>::type>
+static void BitpackingDecodeToBuffer(BitpackingScanState<T> &scan_state, idx_t scan_count, T *result_data) {
+	const bool skip_sign_extend = true;
+	idx_t scanned = 0;
+	while (scanned < scan_count) {
+		D_ASSERT(scan_state.current_group_offset <= BITPACKING_METADATA_GROUP_SIZE);
+		if (scan_state.current_group_offset == BITPACKING_METADATA_GROUP_SIZE) {
+			scan_state.LoadNextGroup();
+		}
+
+		idx_t offset_in_compression_group =
+		    scan_state.current_group_offset % BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
+
+		if (scan_state.current_group.mode == BitpackingMode::CONSTANT) {
+			idx_t remaining = scan_count - scanned;
+			idx_t to_scan = MinValue(remaining, BITPACKING_METADATA_GROUP_SIZE - scan_state.current_group_offset);
+			std::fill(result_data + scanned, result_data + scanned + to_scan, scan_state.current_constant);
+			scanned += to_scan;
+			scan_state.current_group_offset += to_scan;
+			continue;
+		}
+		if (scan_state.current_group.mode == BitpackingMode::CONSTANT_DELTA) {
+			idx_t remaining = scan_count - scanned;
+			idx_t to_scan = MinValue(remaining, BITPACKING_METADATA_GROUP_SIZE - scan_state.current_group_offset);
+			T *target_ptr = result_data + scanned;
+			for (idx_t i = 0; i < to_scan; i++) {
+				idx_t multiplier = scan_state.current_group_offset + i;
+				target_ptr[i] = static_cast<T>((static_cast<T_U>(scan_state.current_constant) * multiplier) +
+				                               static_cast<T_U>(scan_state.current_frame_of_reference));
+			}
+			scanned += to_scan;
+			scan_state.current_group_offset += to_scan;
+			continue;
+		}
+		D_ASSERT(scan_state.current_group.mode == BitpackingMode::FOR ||
+		         scan_state.current_group.mode == BitpackingMode::DELTA_FOR);
+
+		idx_t to_scan = MinValue<idx_t>(scan_count - scanned, BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE -
+		                                                          offset_in_compression_group);
+		data_ptr_t current_position_ptr =
+		    scan_state.current_group_ptr + scan_state.current_group_offset * scan_state.current_width / 8;
+		data_ptr_t decompression_group_start_pointer =
+		    current_position_ptr - offset_in_compression_group * scan_state.current_width / 8;
+
+		T *current_result_ptr = result_data + scanned;
+		if (to_scan == BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE && offset_in_compression_group == 0) {
+			BitpackingPrimitives::UnPackBlock<T>(data_ptr_cast(current_result_ptr), decompression_group_start_pointer,
+			                                     scan_state.current_width, skip_sign_extend);
+		} else {
+			BitpackingPrimitives::UnPackBlock<T>(data_ptr_cast(scan_state.decompression_buffer),
+			                                     decompression_group_start_pointer, scan_state.current_width,
+			                                     skip_sign_extend);
+			memcpy(current_result_ptr, scan_state.decompression_buffer + offset_in_compression_group,
+			       to_scan * sizeof(T));
+		}
+
+		if (scan_state.current_group.mode == BitpackingMode::DELTA_FOR) {
+			ApplyFrameOfReference<T_S>(reinterpret_cast<T_S *>(current_result_ptr),
+			                           static_cast<T_S>(scan_state.current_frame_of_reference), to_scan);
+			DeltaDecode<T_S>(reinterpret_cast<T_S *>(current_result_ptr),
+			                 static_cast<T_S>(scan_state.current_delta_offset), to_scan);
+			scan_state.current_delta_offset = current_result_ptr[to_scan - 1];
+		} else {
+			ApplyFrameOfReference<T>(current_result_ptr, scan_state.current_frame_of_reference, to_scan);
+		}
+
+		scanned += to_scan;
+		scan_state.current_group_offset += to_scan;
+	}
+}
+
+bool BitpackingPairedCompareLessINT32(ColumnSegment &lhs_segment, ColumnScanState &lhs_state,
+                                      ColumnSegment &rhs_segment, ColumnScanState &rhs_state, idx_t scan_count,
+                                      bool *out_less) {
+	(void)lhs_segment;
+	(void)rhs_segment;
+	if (scan_count > STANDARD_VECTOR_SIZE || !out_less || !lhs_state.scan_state || !rhs_state.scan_state) {
+		return false;
+	}
+	auto &lhs = lhs_state.scan_state->Cast<BitpackingScanState<int32_t>>();
+	auto &rhs = rhs_state.scan_state->Cast<BitpackingScanState<int32_t>>();
+
+	// Interleave decode in ALGORITHM_GROUP-sized chunks so both streams stay hot in L1 while comparing.
+	int32_t lhs_buf[BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE];
+	int32_t rhs_buf[BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE];
+	idx_t scanned = 0;
+	while (scanned < scan_count) {
+		const idx_t to_scan = MinValue<idx_t>(scan_count - scanned, BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE);
+		BitpackingDecodeToBuffer<int32_t>(lhs, to_scan, lhs_buf);
+		BitpackingDecodeToBuffer<int32_t>(rhs, to_scan, rhs_buf);
+		for (idx_t i = 0; i < to_scan; i++) {
+			out_less[scanned + i] = lhs_buf[i] < rhs_buf[i];
+		}
+		scanned += to_scan;
+	}
+	return true;
+}
+
+template <class T, class OP>
+static idx_t BitpackingFilterFlatValues(const T *values, SelectionVector &sel, idx_t approved_tuple_count,
+                                        SelectionVector &result_sel, T predicate) {
+	idx_t result_count = 0;
+	for (idx_t i = 0; i < approved_tuple_count; i++) {
+		auto idx = sel.get_index(i);
+		auto comparison_result = OP::Operation(values[idx], predicate);
+		result_sel.set_index(result_count, idx);
+		result_count += comparison_result;
+	}
+	return result_count;
+}
+
+template <class T>
+static void BitpackingApplyConstantFilter(const T *values, SelectionVector &sel, idx_t &approved_tuple_count,
+                                          const ConstantFilter &constant_filter) {
+	auto predicate = constant_filter.constant.GetValueUnsafe<T>();
+	SelectionVector result_sel(approved_tuple_count);
+	switch (constant_filter.comparison_type) {
+	case ExpressionType::COMPARE_EQUAL:
+		approved_tuple_count =
+		    BitpackingFilterFlatValues<T, Equals>(values, sel, approved_tuple_count, result_sel, predicate);
+		break;
+	case ExpressionType::COMPARE_NOTEQUAL:
+		approved_tuple_count =
+		    BitpackingFilterFlatValues<T, NotEquals>(values, sel, approved_tuple_count, result_sel, predicate);
+		break;
+	case ExpressionType::COMPARE_LESSTHAN:
+		approved_tuple_count =
+		    BitpackingFilterFlatValues<T, LessThan>(values, sel, approved_tuple_count, result_sel, predicate);
+		break;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		approved_tuple_count =
+		    BitpackingFilterFlatValues<T, GreaterThan>(values, sel, approved_tuple_count, result_sel, predicate);
+		break;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		approved_tuple_count =
+		    BitpackingFilterFlatValues<T, LessThanEquals>(values, sel, approved_tuple_count, result_sel, predicate);
+		break;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		approved_tuple_count =
+		    BitpackingFilterFlatValues<T, GreaterThanEquals>(values, sel, approved_tuple_count, result_sel, predicate);
+		break;
+	default:
+		throw NotImplementedException("Unknown comparison type for bitpacking filter");
+	}
+	sel.Initialize(result_sel);
+}
+
+template <class T>
+static bool BitpackingApplyFilterRecursive(const T *values, SelectionVector &sel, idx_t &approved_tuple_count,
+                                           const TableFilter &filter) {
+	switch (filter.filter_type) {
+	case TableFilterType::CONSTANT_COMPARISON: {
+		auto &constant_filter = filter.Cast<ConstantFilter>();
+		BitpackingApplyConstantFilter(values, sel, approved_tuple_count, constant_filter);
+		return true;
+	}
+	case TableFilterType::CONJUNCTION_AND: {
+		auto &conjunction_and = filter.Cast<ConjunctionAndFilter>();
+		for (auto &child_filter : conjunction_and.child_filters) {
+			if (!BitpackingApplyFilterRecursive(values, sel, approved_tuple_count, *child_filter)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+template <class T>
+struct BitpackingRangePredicate {
+	bool has_lower = false;
+	bool lower_inclusive = false;
+	T lower;
+	bool has_upper = false;
+	bool upper_inclusive = false;
+	T upper;
+};
+
+template <class T>
+static bool BitpackingAppendConstantPredicate(const ConstantFilter &filter, BitpackingRangePredicate<T> &predicate) {
+	auto constant = filter.constant.GetValueUnsafe<T>();
+	switch (filter.comparison_type) {
+	case ExpressionType::COMPARE_GREATERTHAN:
+		if (!predicate.has_lower || constant >= predicate.lower) {
+			predicate.lower = constant;
+			predicate.lower_inclusive = false;
+			predicate.has_lower = true;
+		}
+		return true;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		if (!predicate.has_lower || constant > predicate.lower ||
+		    (constant == predicate.lower && !predicate.lower_inclusive)) {
+			predicate.lower = constant;
+			predicate.lower_inclusive = true;
+			predicate.has_lower = true;
+		}
+		return true;
+	case ExpressionType::COMPARE_LESSTHAN:
+		if (!predicate.has_upper || constant <= predicate.upper) {
+			predicate.upper = constant;
+			predicate.upper_inclusive = false;
+			predicate.has_upper = true;
+		}
+		return true;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		if (!predicate.has_upper || constant < predicate.upper ||
+		    (constant == predicate.upper && !predicate.upper_inclusive)) {
+			predicate.upper = constant;
+			predicate.upper_inclusive = true;
+			predicate.has_upper = true;
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+template <class T>
+static inline bool BitpackingMatchesPredicate(const BitpackingRangePredicate<T> &predicate, T value) {
+	if (predicate.has_lower) {
+		if (predicate.lower_inclusive) {
+			if (value < predicate.lower) {
+				return false;
+			}
+		} else if (value <= predicate.lower) {
+			return false;
+		}
+	}
+	if (predicate.has_upper) {
+		if (predicate.upper_inclusive) {
+			if (value > predicate.upper) {
+				return false;
+			}
+		} else if (value >= predicate.upper) {
+			return false;
+		}
+	}
+	return true;
+}
+
+template <class T>
+void BitpackingFilter(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result,
+                      SelectionVector &sel, idx_t &approved_tuple_count, const TableFilter &filter,
+                      TableFilterState &filter_state) {
+	(void)filter_state;
+	if (!BitpackingNativeFilterEnabled()) {
+		BitpackingScanPartial<T>(segment, state, scan_count, result, 0);
+		UnifiedVectorFormat vdata;
+		result.ToUnifiedFormat(scan_count, vdata);
+		ColumnSegment::FilterSelection(sel, result, vdata, filter, filter_state, scan_count, approved_tuple_count);
+		return;
+	}
+	BitpackingScanPartial<T>(segment, state, scan_count, result, 0);
+	auto *values = FlatVector::GetData<T>(result);
+	if (!BitpackingApplyFilterRecursive(values, sel, approved_tuple_count, filter)) {
+		UnifiedVectorFormat vdata;
+		result.ToUnifiedFormat(scan_count, vdata);
+		ColumnSegment::FilterSelection(sel, result, vdata, filter, filter_state, scan_count, approved_tuple_count);
+	}
+}
+
 //===--------------------------------------------------------------------===//
 // Fetch
 //===--------------------------------------------------------------------===//
@@ -967,6 +1243,7 @@ CompressionFunction GetBitpackingFunction(PhysicalType data_type) {
 	    BitpackingFinalAnalyze<T>, BitpackingInitCompression<T, WRITE_STATISTICS>,
 	    BitpackingCompress<T, WRITE_STATISTICS>, BitpackingFinalizeCompress<T, WRITE_STATISTICS>, BitpackingInitScan<T>,
 	    BitpackingScan<T>, BitpackingScanPartial<T>, BitpackingFetchRow<T>, BitpackingSkip<T>);
+	bitpacking.filter = BitpackingFilter<T>;
 	bitpacking.get_segment_info = BitpackingGetSegmentInfo<T>;
 	return bitpacking;
 }

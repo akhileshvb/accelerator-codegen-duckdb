@@ -1,0 +1,74 @@
+#pragma once
+
+#include "duckdb/common/common.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/common/vector.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/storage/object_cache.hpp"
+#include "duckdb/storage/storage_index.hpp"
+
+namespace duckdb {
+
+class ClientContext;
+class DataChunk;
+class TableCatalogEntry;
+class Vector;
+
+enum class TableMutationKind : uint8_t { INSERT = 0, DELETE = 1, UPDATE = 2 };
+
+struct ProjectedColumnValue {
+	PhysicalIndex column_index;
+	Value value;
+};
+
+struct TableMutationRow {
+	vector<ProjectedColumnValue> values;
+};
+
+struct TableMutationEvent {
+	TableMutationKind kind = TableMutationKind::INSERT;
+	idx_t catalog_oid = 0;
+	idx_t schema_oid = 0;
+	idx_t table_oid = 0;
+	string table_name;
+	vector<PhysicalIndex> updated_columns;
+	vector<TableMutationRow> rows;
+};
+
+//! Optional per-connection consumer for table mutations (implemented in accelerator_codegen).
+class MutationConsumer : public ClientContextState {
+public:
+	virtual void OnTableMutation(ClientContext &context, const TableMutationEvent &event) = 0;
+};
+
+class MutationWatchProvider : public ObjectCacheEntry {
+public:
+	static constexpr const char *CACHE_KEY = "accel_mutation_watch_provider";
+	string GetObjectType() override {
+		return "MutationWatchProvider";
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx();
+	}
+	virtual bool TryGetWatchedColumns(TableCatalogEntry &table, vector<PhysicalIndex> &columns) = 0;
+	virtual bool TryGetUpdateOldColumns(TableCatalogEntry &table, const vector<PhysicalIndex> &updated_columns,
+	                                    vector<PhysicalIndex> &old_columns) = 0;
+
+	static MutationWatchProvider *TryGet(ClientContext &context);
+};
+
+class MutationRecorder {
+public:
+	static bool IsActive(ClientContext &context);
+	static void Record(ClientContext &context, const TableMutationEvent &event);
+
+	static void RecordInsert(ClientContext &context, TableCatalogEntry &table, DataChunk &inserted_rows,
+	                         const vector<PhysicalIndex> &projected_columns);
+	static void RecordDelete(ClientContext &context, TableCatalogEntry &table, Vector &row_ids, idx_t count,
+	                         const vector<PhysicalIndex> &projected_columns);
+	static void RecordUpdate(ClientContext &context, TableCatalogEntry &table, Vector &row_ids,
+	                         const vector<PhysicalIndex> &updated_columns, DataChunk &new_values,
+	                         const vector<PhysicalIndex> &old_value_columns, DataChunk *old_values = nullptr);
+};
+
+} // namespace duckdb
