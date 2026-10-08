@@ -1,4 +1,7 @@
 #include "duckdb/transaction/duck_transaction_manager.hpp"
+#include "duckdb/accelerator/mutation_recorder.hpp"
+#include "duckdb/accelerator/snapshot_override.hpp"
+#include "duckdb/common/unordered_map.hpp"
 
 #include "duckdb/main/client_data.hpp"
 
@@ -19,6 +22,34 @@
 #include "duckdb/main/settings.hpp"
 
 namespace duckdb {
+
+namespace {
+mutex start_override_lock;
+unordered_map<ClientContext *, transaction_t> &StartOverrides() {
+	static unordered_map<ClientContext *, transaction_t> overrides;
+	return overrides;
+}
+bool StartOverride(ClientContext &context, transaction_t &start_time) {
+	lock_guard<mutex> guard(start_override_lock);
+	auto &overrides = StartOverrides();
+	auto entry = overrides.find(&context);
+	if (entry == overrides.end()) {
+		return false;
+	}
+	start_time = entry->second;
+	return true;
+}
+} // namespace
+
+void SetTransactionStartOverride(ClientContext &context, transaction_t start_time) {
+	lock_guard<mutex> guard(start_override_lock);
+	StartOverrides()[&context] = start_time;
+}
+
+void ClearTransactionStartOverride(ClientContext &context) {
+	lock_guard<mutex> guard(start_override_lock);
+	StartOverrides().erase(&context);
+}
 
 void DuckCleanupInfo::Cleanup() {
 	for (auto &transaction : transactions) {
@@ -74,7 +105,15 @@ Transaction &DuckTransactionManager::StartTransaction(ClientContext &context) {
 	} // LCOV_EXCL_STOP
 
 	// obtain the start time and transaction ID of this transaction
-	transaction_t start_time = current_start_timestamp++;
+	transaction_t start_time;
+	transaction_t forced_start;
+	if (StartOverride(context, forced_start) && forced_start < current_start_timestamp && !active_transactions.empty() &&
+	    forced_start >= lowest_active_start) {
+		// a snapshot read at an active transaction's start (snapshot_override.hpp)
+		start_time = forced_start;
+	} else {
+		start_time = current_start_timestamp++;
+	}
 	transaction_t transaction_id = current_transaction_id++;
 	if (active_transactions.empty()) {
 		lowest_active_start = start_time;
@@ -407,6 +446,12 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 	} else {
 		DUCKDB_LOG(context, TransactionLogType, db, "Commit", info.commit_id);
 		last_commit = info.commit_id;
+		for (auto &state : context.registered_state->States()) {
+			auto observer = dynamic_cast<CommitObserver *>(state.get());
+			if (observer) {
+				observer->OnCommit(db, info.commit_id);
+			}
+		}
 
 		// check if catalog changes were made
 		if (transaction.catalog_version >= TRANSACTION_ID_START) {

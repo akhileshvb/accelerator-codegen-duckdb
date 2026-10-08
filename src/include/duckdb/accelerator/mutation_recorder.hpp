@@ -41,6 +41,19 @@ public:
 	virtual void OnTableMutation(ClientContext &context, const TableMutationEvent &event) = 0;
 };
 
+class AttachedDatabase;
+
+//! Optional per-connection observer of commit ids (implemented in accelerator_codegen). Told the commit id of each
+//! of the connection's transactions that commits on `db`, while the commit is still serialized: a transaction sees
+//! that commit iff its start time is greater than the commit id.
+class CommitObserver : public ClientContextState {
+public:
+	//! Out of line (and exported) so that the type has one typeinfo, which the commit path's dynamic_cast and
+	//! implementations in other libraries share.
+	DUCKDB_API ~CommitObserver() override;
+	virtual void OnCommit(AttachedDatabase &db, transaction_t commit_id) = 0;
+};
+
 class MutationWatchProvider : public ObjectCacheEntry {
 public:
 	static constexpr const char *CACHE_KEY = "accel_mutation_watch_provider";

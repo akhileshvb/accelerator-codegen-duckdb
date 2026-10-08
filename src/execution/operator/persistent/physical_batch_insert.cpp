@@ -1,4 +1,5 @@
 #include "duckdb/execution/operator/persistent/physical_batch_insert.hpp"
+#include "duckdb/accelerator/mutation_recorder.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/execution/operator/persistent/batch_memory_manager.hpp"
@@ -551,6 +552,16 @@ SinkResultType PhysicalBatchInsert::Sink(ExecutionContext &context, DataChunk &i
 	if (new_row_group) {
 		// we have already written to disk - flush the next row group as well
 		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
+	}
+	// Report the rows to mutation consumers, as PhysicalInsert does (INSERT ... SELECT
+	// with preserved order takes this path).
+	if (MutationRecorder::IsActive(context.client)) {
+		if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
+			vector<PhysicalIndex> watched_columns;
+			if (provider->TryGetWatchedColumns(table, watched_columns)) {
+				MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
+			}
+		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

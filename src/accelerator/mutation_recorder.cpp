@@ -12,6 +12,8 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 
 namespace duckdb {
+
+CommitObserver::~CommitObserver() = default;
 namespace {
 
 TableMutationEvent MakeBaseEvent(TableCatalogEntry &table, TableMutationKind kind) {
