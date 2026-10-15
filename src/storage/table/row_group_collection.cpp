@@ -430,6 +430,9 @@ void RowGroupCollection::Fetch(TransactionData transaction, DataChunk &result, c
 	auto row_ids = FlatVector::GetData<row_t>(row_identifiers);
 	idx_t count = 0;
 	auto row_groups = GetRowGroups();
+	// Dense row ids: when at least this many requested rows fall in one vector, decode that vector once per column.
+	static constexpr idx_t VECTOR_SCAN_THRESHOLD = 12;
+	SelectionVector vector_sel;
 	for (idx_t i = 0; i < fetch_count; i++) {
 		auto row_id = row_ids[i];
 		optional_ptr<SegmentNode<RowGroup>> row_group;
@@ -444,6 +447,40 @@ void RowGroupCollection::Fetch(TransactionData transaction, DataChunk &result, c
 		}
 		auto &current_row_group = row_group->GetNode();
 		auto offset_in_row_group = UnsafeNumericCast<idx_t>(row_id) - row_group->GetRowStart();
+		if (state.allow_vector_scan && state.fetch_type == FetchType::TRANSACTIONAL_FETCH &&
+		    i + VECTOR_SCAN_THRESHOLD <= fetch_count && current_row_group.CanFetchByVectorScan(column_ids)) {
+			const idx_t vector_index = offset_in_row_group / STANDARD_VECTOR_SIZE;
+			const idx_t vector_start = vector_index * STANDARD_VECTOR_SIZE;
+			const idx_t group_start = row_group->GetRowStart();
+			const idx_t vector_end = MinValue<idx_t>(vector_start + STANDARD_VECTOR_SIZE, current_row_group.count);
+			// the run of requested rows that fall in this vector
+			idx_t run_end = i + 1;
+			while (run_end < fetch_count && row_ids[run_end] >= 0 &&
+			       UnsafeNumericCast<idx_t>(row_ids[run_end]) >= group_start + vector_start &&
+			       UnsafeNumericCast<idx_t>(row_ids[run_end]) < group_start + vector_end) {
+				run_end++;
+			}
+			if (run_end - i >= VECTOR_SCAN_THRESHOLD) {
+				if (!vector_sel.data()) {
+					vector_sel.Initialize(STANDARD_VECTOR_SIZE);
+				}
+				idx_t visible = 0;
+				for (idx_t k = i; k < run_end; k++) {
+					auto offset = UnsafeNumericCast<idx_t>(row_ids[k]) - group_start;
+					if (!current_row_group.Fetch(transaction, offset)) {
+						continue;
+					}
+					vector_sel.set_index(visible++, offset - vector_start);
+				}
+				if (visible > 0) {
+					current_row_group.FetchVectorRows(transaction, column_ids, vector_index, vector_sel, visible,
+					                                  result, count);
+					count += visible;
+				}
+				i = run_end - 1;
+				continue;
+			}
+		}
 		if (state.fetch_type == FetchType::TRANSACTIONAL_FETCH &&
 		    !current_row_group.Fetch(transaction, offset_in_row_group)) {
 			continue;

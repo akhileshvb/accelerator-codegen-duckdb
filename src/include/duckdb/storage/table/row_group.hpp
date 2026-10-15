@@ -183,6 +183,13 @@ public:
 	void FetchRow(TransactionData transaction, ColumnFetchState &state, const vector<StorageIndex> &column_ids,
 	              row_t row_id, DataChunk &result, idx_t result_idx);
 
+	//! Fetch rows of ONE vector of this row group by decoding the vector once per column: `offsets` are the rows'
+	//! offsets inside the vector (already filtered for visibility), written to result rows
+	//! [result_start, result_start + count). Only for non-nested plain columns (see CanFetchByVectorScan).
+	void FetchVectorRows(TransactionData transaction, const vector<StorageIndex> &column_ids, idx_t vector_index,
+	                     const SelectionVector &offsets, idx_t count, DataChunk &result, idx_t result_start);
+	bool CanFetchByVectorScan(const vector<StorageIndex> &column_ids);
+
 	//! Append count rows to the version info
 	void AppendVersionInfo(TransactionData transaction, idx_t count);
 	//! Commit a previous append made by RowGroup::AppendVersionInfo

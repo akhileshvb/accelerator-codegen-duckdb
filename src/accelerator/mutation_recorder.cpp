@@ -35,16 +35,15 @@ idx_t FindColumnPosition(const vector<PhysicalIndex> &columns, PhysicalIndex tar
 	return DConstants::INVALID_INDEX;
 }
 
-void AppendProjectedRow(TableMutationEvent &event, DataChunk &chunk, idx_t row_idx,
-                        const vector<PhysicalIndex> &projected_columns, bool dense_projected_chunk) {
-	TableMutationRow row;
-	row.values.reserve(projected_columns.size());
+//! Adds the projected columns of `chunk` (dense: column i of the chunk is projected column i; otherwise the chunk is
+//! indexed by table column) to the event, by reference.
+void AppendColumns(TableMutationEvent &event, DataChunk &chunk, const vector<PhysicalIndex> &projected_columns,
+                   bool dense_projected_chunk) {
 	for (idx_t col_idx = 0; col_idx < projected_columns.size(); col_idx++) {
 		const auto chunk_column = dense_projected_chunk ? col_idx : projected_columns[col_idx].index;
-		ProjectedColumnValue projected {projected_columns[col_idx], chunk.GetValue(chunk_column, row_idx)};
-		row.values.push_back(std::move(projected));
+		event.columns.push_back(projected_columns[col_idx]);
+		event.vectors.push_back(&chunk.data[chunk_column]);
 	}
-	event.rows.push_back(std::move(row));
 }
 
 void FetchOldRows(ClientContext &context, TableCatalogEntry &table, Vector &row_ids, idx_t count,
@@ -61,6 +60,7 @@ void FetchOldRows(ClientContext &context, TableCatalogEntry &table, Vector &row_
 	fetch_chunk.Initialize(Allocator::Get(context), types, count);
 	auto &transaction = DuckTransaction::Get(context, table.catalog);
 	auto fetch_state = ColumnFetchState();
+	fetch_state.allow_vector_scan = true;
 	data_table.Fetch(transaction, fetch_chunk, storage_columns, row_ids, count, fetch_state);
 }
 
@@ -106,9 +106,9 @@ void MutationRecorder::RecordInsert(ClientContext &context, TableCatalogEntry &t
 		return;
 	}
 	auto event = MakeBaseEvent(table, TableMutationKind::INSERT);
-	for (idx_t row = 0; row < inserted_rows.size(); row++) {
-		AppendProjectedRow(event, inserted_rows, row, projected_columns, false);
-	}
+	AppendColumns(event, inserted_rows, projected_columns, false);
+	event.row_count = inserted_rows.size();
+	event.old_count = event.columns.size();
 	Record(context, event);
 }
 
@@ -120,10 +120,13 @@ void MutationRecorder::RecordDelete(ClientContext &context, TableCatalogEntry &t
 	DataChunk fetch_chunk;
 	row_ids.Flatten(count);
 	FetchOldRows(context, table, row_ids, count, projected_columns, fetch_chunk);
-	auto event = MakeBaseEvent(table, TableMutationKind::DELETE);
-	for (idx_t row = 0; row < fetch_chunk.size(); row++) {
-		AppendProjectedRow(event, fetch_chunk, row, projected_columns, true);
+	if (fetch_chunk.size() == 0) {
+		return;
 	}
+	auto event = MakeBaseEvent(table, TableMutationKind::DELETE);
+	AppendColumns(event, fetch_chunk, projected_columns, true);
+	event.row_count = fetch_chunk.size();
+	event.old_count = event.columns.size();
 	Record(context, event);
 }
 
@@ -145,21 +148,12 @@ void MutationRecorder::RecordUpdate(ClientContext &context, TableCatalogEntry &t
 		old_chunk = &fetched_old;
 	}
 
-	for (idx_t row = 0; row < count; row++) {
-		TableMutationRow mutation_row;
-		mutation_row.values.reserve(updated_columns.size() + (old_chunk ? old_value_columns.size() : 0));
-		if (old_chunk) {
-			for (idx_t col_idx = 0; col_idx < old_value_columns.size(); col_idx++) {
-				ProjectedColumnValue projected {old_value_columns[col_idx], old_chunk->GetValue(col_idx, row)};
-				mutation_row.values.push_back(std::move(projected));
-			}
-		}
-		for (idx_t col_idx = 0; col_idx < updated_columns.size(); col_idx++) {
-			ProjectedColumnValue projected {updated_columns[col_idx], new_values.GetValue(col_idx, row)};
-			mutation_row.values.push_back(std::move(projected));
-		}
-		event.rows.push_back(std::move(mutation_row));
+	if (old_chunk) {
+		AppendColumns(event, const_cast<DataChunk &>(*old_chunk), old_value_columns, true);
 	}
+	event.old_count = event.columns.size();
+	AppendColumns(event, new_values, updated_columns, true);
+	event.row_count = count;
 	Record(context, event);
 }
 

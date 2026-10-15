@@ -2,6 +2,7 @@
 
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -12,19 +13,14 @@ namespace duckdb {
 class ClientContext;
 class DataChunk;
 class TableCatalogEntry;
-class Vector;
 
 enum class TableMutationKind : uint8_t { INSERT = 0, DELETE = 1, UPDATE = 2 };
 
-struct ProjectedColumnValue {
-	PhysicalIndex column_index;
-	Value value;
-};
-
-struct TableMutationRow {
-	vector<ProjectedColumnValue> values;
-};
-
+//! A mutation as columns, not cells: `columns[i]` is the table column that `vectors[i]` holds for `row_count` rows
+//! (row r of every vector is the same row). The vectors belong to the recording statement and are valid only during
+//! MutationConsumer::OnTableMutation; they may be flat, constant or dictionary (use ToUnifiedFormat).
+//! DELETE / INSERT: one vector per projected column. UPDATE: the first `old_count` vectors are the old values of the
+//! watched columns, the rest the new values of `updated_columns` (in that order).
 struct TableMutationEvent {
 	TableMutationKind kind = TableMutationKind::INSERT;
 	idx_t catalog_oid = 0;
@@ -32,7 +28,10 @@ struct TableMutationEvent {
 	idx_t table_oid = 0;
 	string table_name;
 	vector<PhysicalIndex> updated_columns;
-	vector<TableMutationRow> rows;
+	vector<PhysicalIndex> columns;
+	vector<Vector *> vectors; // not const: Vector::ToUnifiedFormat is non-const (it does not modify a flat vector)
+	idx_t row_count = 0;
+	idx_t old_count = 0;
 };
 
 //! Optional per-connection consumer for table mutations (implemented in accelerator_codegen).

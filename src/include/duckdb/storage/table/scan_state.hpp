@@ -157,6 +157,9 @@ enum class FetchType {
 
 struct ColumnFetchState {
 	FetchType fetch_type = FetchType::TRANSACTIONAL_FETCH;
+	//! Allow RowGroupCollection::Fetch to decode a whole vector once for many requested rows of that vector (dense
+	//! row ids), instead of one row at a time (which decompresses the row's block of values for every row).
+	bool allow_vector_scan = false;
 	//! The query context for this fetch
 	QueryContext context;
 	//! The set of pinned block handles for this set of fetches

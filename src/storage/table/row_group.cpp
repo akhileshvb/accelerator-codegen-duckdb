@@ -6,6 +6,7 @@
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/adaptive_filter.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/table_filter.hpp"
@@ -1373,6 +1374,34 @@ void RowGroup::FetchRow(TransactionData transaction, ColumnFetchState &state, co
 		// regular column: fetch data from the base column
 		auto &col_data = GetColumn(column);
 		col_data.FetchRow(transaction, state, column, row_id, result_vector, result_idx);
+	}
+}
+
+bool RowGroup::CanFetchByVectorScan(const vector<StorageIndex> &column_ids) {
+	for (auto &column : column_ids) {
+		if (column.IsRowIdColumn() || column.HasChildren() || column.IsPushdownExtract()) {
+			return false;
+		}
+		auto &type = GetColumn(column).type;
+		if (type.IsNested() || type.id() == LogicalTypeId::VARIANT) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void RowGroup::FetchVectorRows(TransactionData transaction, const vector<StorageIndex> &column_ids,
+                               idx_t vector_index, const SelectionVector &offsets, idx_t count, DataChunk &result,
+                               idx_t result_start) {
+	for (idx_t col_idx = 0; col_idx < column_ids.size(); col_idx++) {
+		auto &column = column_ids[col_idx];
+		auto &col_data = GetColumn(column);
+		ColumnScanState scan_state(nullptr);
+		scan_state.Initialize(QueryContext(), col_data.type, column, nullptr);
+		col_data.InitializeScanWithOffset(scan_state, vector_index * STANDARD_VECTOR_SIZE);
+		Vector decoded(col_data.type);
+		col_data.Scan(transaction, vector_index, scan_state, decoded);
+		VectorOperations::Copy(decoded, result.data[col_idx], offsets, count, 0, result_start);
 	}
 }
 
