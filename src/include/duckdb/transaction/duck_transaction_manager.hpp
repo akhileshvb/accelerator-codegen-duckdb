@@ -69,6 +69,8 @@ public:
 	transaction_t GetActiveCheckpoint() const {
 		return active_checkpoint;
 	}
+	//! Start times of the active transactions that have made changes (accelerator capture barriers).
+	DUCKDB_API vector<transaction_t> ActiveWriterStarts();
 	transaction_t GetNewCheckpointId();
 	void ResetCheckpointId();
 

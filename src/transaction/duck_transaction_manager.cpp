@@ -340,6 +340,17 @@ void DuckTransactionManager::CleanupTransactions() {
 	}
 }
 
+vector<transaction_t> DuckTransactionManager::ActiveWriterStarts() {
+	lock_guard<mutex> lock(transaction_lock);
+	vector<transaction_t> starts;
+	for (auto &transaction : active_transactions) {
+		if (transaction->ChangesMade()) {
+			starts.push_back(transaction->start_time);
+		}
+	}
+	return starts;
+}
+
 ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Transaction &transaction_p) {
 	auto &transaction = transaction_p.Cast<DuckTransaction>();
 	unique_lock<mutex> t_lock(transaction_lock);
