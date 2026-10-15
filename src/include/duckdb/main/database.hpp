@@ -36,6 +36,7 @@ struct DatabaseCacheEntry;
 class LogManager;
 class ExternalFileCache;
 class ResultSetManager;
+class DatabaseCaptureRegistry;
 
 class DatabaseInstance : public enable_shared_from_this<DatabaseInstance> {
 	friend class DuckDB;
@@ -59,6 +60,8 @@ public:
 	DUCKDB_API TaskScheduler &GetScheduler();
 	DUCKDB_API ObjectCache &GetObjectCache();
 	DUCKDB_API ConnectionManager &GetConnectionManager();
+	//! Database-level mutation consumers / transaction observers (accelerator hooks)
+	DUCKDB_API DatabaseCaptureRegistry &GetCaptureRegistry();
 	DUCKDB_API ExtensionManager &GetExtensionManager();
 	DUCKDB_API ValidChecker &GetValidChecker();
 	DUCKDB_API LogManager &GetLogManager() const;
@@ -100,6 +103,7 @@ private:
 	unique_ptr<LogManager> log_manager;
 	unique_ptr<ExternalFileCache> external_file_cache;
 	unique_ptr<ResultSetManager> result_set_manager;
+	unique_ptr<DatabaseCaptureRegistry> capture_registry;
 
 	duckdb_ext_api_v1 (*create_api_v1)();
 };

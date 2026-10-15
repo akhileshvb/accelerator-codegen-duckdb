@@ -1,4 +1,5 @@
 #include "duckdb/accelerator/mutation_recorder.hpp"
+#include "duckdb/accelerator/capture_registry.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -77,10 +78,7 @@ MutationWatchProvider *MutationWatchProvider::TryGet(ClientContext &context) {
 }
 
 bool MutationRecorder::IsActive(ClientContext &context) {
-	if (!context.registered_state) {
-		return false;
-	}
-	for (auto &state : context.registered_state->States()) {
+	for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 		if (dynamic_cast<MutationConsumer *>(state.get()) != nullptr) {
 			return true;
 		}
@@ -89,10 +87,7 @@ bool MutationRecorder::IsActive(ClientContext &context) {
 }
 
 void MutationRecorder::Record(ClientContext &context, const TableMutationEvent &event) {
-	if (!context.registered_state) {
-		return;
-	}
-	for (auto &state : context.registered_state->States()) {
+	for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 		auto *consumer = dynamic_cast<MutationConsumer *>(state.get());
 		if (consumer) {
 			consumer->OnTableMutation(context, event);

@@ -23,6 +23,7 @@
 #include "duckdb/planner/collation_binding.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "duckdb/accelerator/capture_registry.hpp"
 #include "duckdb/storage/standard_buffer_manager.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/storage/block_allocator.hpp"
@@ -72,7 +73,8 @@ DBConfig::DBConfig(const case_insensitive_map_t<Value> &config_dict, bool read_o
 DBConfig::~DBConfig() {
 }
 
-DatabaseInstance::DatabaseInstance() : db_validity(*this) {
+DatabaseInstance::DatabaseInstance()
+    : db_validity(*this), capture_registry(make_uniq<DatabaseCaptureRegistry>()) {
 	config.is_user_config = false;
 	create_api_v1 = nullptr;
 }
@@ -380,6 +382,10 @@ DatabaseManager &DatabaseManager::Get(ClientContext &db) {
 
 TaskScheduler &DatabaseInstance::GetScheduler() {
 	return *scheduler;
+}
+
+DatabaseCaptureRegistry &DatabaseInstance::GetCaptureRegistry() {
+	return *capture_registry;
 }
 
 ObjectCache &DatabaseInstance::GetObjectCache() {

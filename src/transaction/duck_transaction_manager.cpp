@@ -1,4 +1,5 @@
 #include "duckdb/transaction/duck_transaction_manager.hpp"
+#include "duckdb/accelerator/capture_registry.hpp"
 #include "duckdb/accelerator/mutation_recorder.hpp"
 #include "duckdb/accelerator/snapshot_override.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -446,10 +447,10 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 	} else {
 		DUCKDB_LOG(context, TransactionLogType, db, "Commit", info.commit_id);
 		last_commit = info.commit_id;
-		for (auto &state : context.registered_state->States()) {
+		for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 			auto observer = dynamic_cast<CommitObserver *>(state.get());
 			if (observer) {
-				observer->OnCommit(db, info.commit_id);
+				observer->OnCommitWithContext(context, db, info.commit_id);
 			}
 		}
 

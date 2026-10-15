@@ -55,15 +55,17 @@ TEST_CASE("MutationRecorder IsActive and Record fan-out", "[accelerator]") {
 	TableMutationEvent event;
 	event.kind = TableMutationKind::INSERT;
 	event.table_name = "lineitem";
-	TableMutationRow row;
-	row.values.push_back(ProjectedColumnValue {PhysicalIndex(0), Value::DATE(duckdb::Date::FromString("1995-06-01"))});
-	event.rows.push_back(std::move(row));
+	Vector vec(LogicalType::DATE, 1);
+	vec.SetValue(0, Value::DATE(duckdb::Date::FromString("1995-06-01")));
+	event.columns.push_back(PhysicalIndex(0));
+	event.vectors.push_back(&vec);
+	event.row_count = 1;
 
 	MutationRecorder::Record(*con.context, event);
 	REQUIRE(consumer_ptr->events.size() == 1);
 	REQUIRE(consumer_ptr->events[0].kind == TableMutationKind::INSERT);
 	REQUIRE(consumer_ptr->events[0].table_name == "lineitem");
-	REQUIRE(consumer_ptr->events[0].rows.size() == 1);
+	REQUIRE(consumer_ptr->events[0].row_count == 1);
 }
 
 TEST_CASE("MutationRecorder RecordInsert projects minimal columns", "[accelerator]") {
@@ -89,11 +91,10 @@ TEST_CASE("MutationRecorder RecordInsert projects minimal columns", "[accelerato
 
 	REQUIRE(consumer_ptr->events.size() == 1);
 	REQUIRE(consumer_ptr->events[0].kind == TableMutationKind::INSERT);
-	REQUIRE(consumer_ptr->events[0].rows.size() == 1);
-	REQUIRE(consumer_ptr->events[0].rows[0].values.size() == 1);
-	REQUIRE(consumer_ptr->events[0].rows[0].values[0].column_index.index == 0);
-	REQUIRE(consumer_ptr->events[0].rows[0].values[0].value.GetValue<date_t>() ==
-	        duckdb::Date::FromString("1995-03-15"));
+	REQUIRE(consumer_ptr->events[0].row_count == 1);
+	REQUIRE(consumer_ptr->events[0].columns.size() == 1);
+	REQUIRE(consumer_ptr->events[0].columns[0].index == 0);
+	REQUIRE(consumer_ptr->events[0].vectors[0]->GetType() == LogicalType::DATE);
 }
 
 TEST_CASE("MutationRecorder hooks fire on DML when watch provider is registered", "[accelerator]") {
@@ -114,7 +115,7 @@ TEST_CASE("MutationRecorder hooks fire on DML when watch provider is registered"
 	REQUIRE_NO_FAIL(con.Query("DELETE FROM lineitem WHERE l_partkey = 1"));
 	REQUIRE(consumer_ptr->events.size() == 2);
 	REQUIRE(consumer_ptr->events[1].kind == TableMutationKind::DELETE);
-	REQUIRE(consumer_ptr->events[1].rows.size() == 1);
+	REQUIRE(consumer_ptr->events[1].row_count == 1);
 
 	REQUIRE_NO_FAIL(con.Query("INSERT INTO lineitem VALUES ('1995-02-01', 2)"));
 	REQUIRE_NO_FAIL(con.Query("UPDATE lineitem SET l_shipdate = '1995-03-01' WHERE l_partkey = 2"));

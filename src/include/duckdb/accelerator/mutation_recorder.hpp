@@ -51,6 +51,11 @@ public:
 	//! implementations in other libraries share.
 	DUCKDB_API ~CommitObserver() override;
 	virtual void OnCommit(AttachedDatabase &db, transaction_t commit_id) = 0;
+	//! Called by the engine instead of OnCommit; the context identifies the committing connection.
+	virtual void OnCommitWithContext(ClientContext &context, AttachedDatabase &db, transaction_t commit_id) {
+		(void)context;
+		OnCommit(db, commit_id);
+	}
 };
 
 class MutationWatchProvider : public ObjectCacheEntry {

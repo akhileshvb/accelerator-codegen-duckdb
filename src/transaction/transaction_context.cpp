@@ -1,4 +1,5 @@
 #include "duckdb/transaction/transaction_context.hpp"
+#include "duckdb/accelerator/capture_registry.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
@@ -38,7 +39,7 @@ void TransactionContext::BeginTransaction() {
 	current_transaction = make_uniq<MetaTransaction>(context, start_timestamp, global_transaction_id);
 
 	// Notify any registered state of transaction begin
-	for (auto &state : context.registered_state->States()) {
+	for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 		state->TransactionBegin(*current_transaction, context);
 	}
 }
@@ -49,13 +50,13 @@ void TransactionContext::Commit() {
 	}
 	auto transaction = std::move(current_transaction);
 	ClearTransaction();
-	for (auto &state : context.registered_state->States()) {
+	for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 		state->TransactionPreCommit(*transaction, context);
 	}
 	auto error = transaction->Commit();
 	// Notify any registered state of transaction commit
 	if (error.HasError()) {
-		for (auto const &s : context.registered_state->States()) {
+		for (auto const &s : DatabaseCaptureRegistry::Get(context).States(context)) {
 			s->TransactionRollback(*transaction, context, error);
 		}
 		if (Exception::InvalidatesDatabase(error.Type()) || error.Type() == ExceptionType::INTERNAL) {
@@ -64,7 +65,7 @@ void TransactionContext::Commit() {
 		}
 		throw TransactionException("Failed to commit: %s", error.RawMessage());
 	}
-	for (auto &state : context.registered_state->States()) {
+	for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 		state->TransactionCommit(*transaction, context);
 	}
 	transaction->Finalize();
@@ -96,7 +97,7 @@ void TransactionContext::Rollback(optional_ptr<ErrorData> error) {
 		rollback_error = ErrorData(ex);
 	}
 	// Notify any registered state of transaction rollback
-	for (auto const &s : context.registered_state->States()) {
+	for (auto const &s : DatabaseCaptureRegistry::Get(context).States(context)) {
 		s->TransactionRollback(*transaction, context, error);
 	}
 	if (rollback_error.HasError()) {
