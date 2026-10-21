@@ -633,7 +633,7 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 		if (return_chunk) {
 			gstate.return_collection.Append(insert_chunk);
 		}
-		storage.LocalAppend(table, context.client, insert_chunk, bound_constraints);
+		// Report the rows before appending: LocalAppend slices the chunk in place when it crosses a row group.
 		if (MutationRecorder::IsActive(context.client)) {
 			if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
 				vector<PhysicalIndex> watched_columns;
@@ -642,6 +642,7 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 				}
 			}
 		}
+		storage.LocalAppend(table, context.client, insert_chunk, bound_constraints);
 		if (action_type == OnConflictAction::UPDATE && lstate.update_chunk.size() != 0) {
 			(void)HandleInsertConflicts<true>(table, context, lstate, gstate, lstate.update_chunk, *this);
 			(void)HandleInsertConflicts<false>(table, context, lstate, gstate, lstate.update_chunk, *this);
@@ -670,12 +671,7 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 	OnConflictHandling(table, context, gstate, lstate, insert_chunk);
 	D_ASSERT(action_type != OnConflictAction::UPDATE);
 
-	auto &optimistic_collection = data_table.GetOptimisticCollection(context.client, lstate.collection_index);
-	auto &collection = *optimistic_collection.collection;
-	auto new_row_group = collection.Append(insert_chunk, lstate.local_append_state);
-	if (new_row_group) {
-		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
-	}
+	// Report the rows before appending: Append slices the chunk in place when it crosses a row group.
 	if (MutationRecorder::IsActive(context.client)) {
 		if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
 			vector<PhysicalIndex> watched_columns;
@@ -683,6 +679,12 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 				MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
 			}
 		}
+	}
+	auto &optimistic_collection = data_table.GetOptimisticCollection(context.client, lstate.collection_index);
+	auto &collection = *optimistic_collection.collection;
+	auto new_row_group = collection.Append(insert_chunk, lstate.local_append_state);
+	if (new_row_group) {
+		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

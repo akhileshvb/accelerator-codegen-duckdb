@@ -546,15 +546,8 @@ SinkResultType PhysicalBatchInsert::Sink(ExecutionContext &context, DataChunk &i
 	storage.VerifyAppendConstraints(*lstate.constraint_state, context.client, insert_chunk, local_table_storage,
 	                                nullptr);
 
-	auto &optimistic_collection = table.GetStorage().GetOptimisticCollection(context.client, lstate.collection_index);
-	auto &collection = *optimistic_collection.collection;
-	auto new_row_group = collection.Append(insert_chunk, lstate.current_append_state);
-	if (new_row_group) {
-		// we have already written to disk - flush the next row group as well
-		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
-	}
-	// Report the rows to mutation consumers, as PhysicalInsert does (INSERT ... SELECT
-	// with preserved order takes this path).
+	// Report the rows to mutation consumers, as PhysicalInsert does (INSERT ... SELECT with preserved order takes
+	// this path), before appending: Append slices the chunk in place when it crosses a row group.
 	if (MutationRecorder::IsActive(context.client)) {
 		if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
 			vector<PhysicalIndex> watched_columns;
@@ -562,6 +555,13 @@ SinkResultType PhysicalBatchInsert::Sink(ExecutionContext &context, DataChunk &i
 				MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
 			}
 		}
+	}
+	auto &optimistic_collection = table.GetStorage().GetOptimisticCollection(context.client, lstate.collection_index);
+	auto &collection = *optimistic_collection.collection;
+	auto new_row_group = collection.Append(insert_chunk, lstate.current_append_state);
+	if (new_row_group) {
+		// we have already written to disk - flush the next row group as well
+		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
