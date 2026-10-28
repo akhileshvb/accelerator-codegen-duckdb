@@ -70,15 +70,12 @@ SinkResultType PhysicalDelete::Sink(ExecutionContext &context, DataChunk &chunk,
 	auto &row_ids = chunk.data[row_id_index];
 
 	lock_guard<mutex> delete_guard(g_state.delete_lock);
+	// Recorded before either path deletes (a table with a unique index, RETURNING): the old values are read here.
+	vector<PhysicalIndex> watched_columns;
+	if (MutationRecorder::WatchedColumns(context.client, tableref, watched_columns)) {
+		MutationRecorder::RecordDelete(context.client, tableref, row_ids, chunk.size(), watched_columns);
+	}
 	if (!return_chunk && !g_state.has_unique_indexes) {
-		if (MutationRecorder::IsActive(context.client)) {
-			if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
-				vector<PhysicalIndex> watched_columns;
-				if (provider->TryGetWatchedColumns(tableref, watched_columns)) {
-					MutationRecorder::RecordDelete(context.client, tableref, row_ids, chunk.size(), watched_columns);
-				}
-			}
-		}
 		g_state.deleted_count += table.Delete(*l_state.delete_state, context.client, row_ids, chunk.size());
 		return SinkResultType::NEED_MORE_INPUT;
 	}

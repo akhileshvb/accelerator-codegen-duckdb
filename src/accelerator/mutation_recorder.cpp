@@ -86,6 +86,18 @@ bool MutationRecorder::IsActive(ClientContext &context) {
 	return false;
 }
 
+bool MutationRecorder::WatchedColumns(ClientContext &context, TableCatalogEntry &table, vector<PhysicalIndex> &columns) {
+	auto *provider = IsActive(context) ? MutationWatchProvider::TryGet(context) : nullptr;
+	return provider && provider->TryGetWatchedColumns(table, columns);
+}
+
+bool MutationRecorder::UpdateOldColumns(ClientContext &context, TableCatalogEntry &table,
+                                        const vector<PhysicalIndex> &updated_columns,
+                                        vector<PhysicalIndex> &old_columns) {
+	auto *provider = IsActive(context) ? MutationWatchProvider::TryGet(context) : nullptr;
+	return provider && provider->TryGetUpdateOldColumns(table, updated_columns, old_columns);
+}
+
 void MutationRecorder::Record(ClientContext &context, const TableMutationEvent &event) {
 	for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 		auto *consumer = dynamic_cast<MutationConsumer *>(state.get());

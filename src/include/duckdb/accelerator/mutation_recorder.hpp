@@ -77,6 +77,11 @@ public:
 class MutationRecorder {
 public:
 	static bool IsActive(ClientContext &context);
+	//! The columns to record for a mutation of `table`; false when nothing records its mutations.
+	static bool WatchedColumns(ClientContext &context, TableCatalogEntry &table, vector<PhysicalIndex> &columns);
+	//! The old values to record with an update of `updated_columns`; false when nothing records it.
+	static bool UpdateOldColumns(ClientContext &context, TableCatalogEntry &table,
+	                             const vector<PhysicalIndex> &updated_columns, vector<PhysicalIndex> &old_columns);
 	static void Record(ClientContext &context, const TableMutationEvent &event);
 
 	static void RecordInsert(ClientContext &context, TableCatalogEntry &table, DataChunk &inserted_rows,

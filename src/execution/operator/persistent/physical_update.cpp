@@ -139,14 +139,9 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 			}
 		}
 		auto &update_state = l_state.GetUpdateState(table, tableref, context.client);
-		if (MutationRecorder::IsActive(context.client)) {
-			if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
-				vector<PhysicalIndex> old_columns;
-				if (provider->TryGetUpdateOldColumns(tableref, columns, old_columns)) {
-					MutationRecorder::RecordUpdate(context.client, tableref, row_ids, columns, update_chunk,
-					                               old_columns);
-				}
-			}
+		vector<PhysicalIndex> old_columns;
+		if (MutationRecorder::UpdateOldColumns(context.client, tableref, columns, old_columns)) {
+			MutationRecorder::RecordUpdate(context.client, tableref, row_ids, columns, update_chunk, old_columns);
 		}
 		table.Update(update_state, context.client, row_ids, columns, update_chunk);
 
@@ -198,6 +193,12 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 		table.Fetch(transaction, delete_chunk, column_ids, row_ids, update_count, fetch_state);
 	}
 
+	// The rows come back under new row ids, so what is recorded is what the engine does: a delete, then an insert.
+	vector<PhysicalIndex> watched_columns;
+	const bool recorded = MutationRecorder::WatchedColumns(context.client, tableref, watched_columns);
+	if (recorded) {
+		MutationRecorder::RecordDelete(context.client, tableref, del_row_ids, update_count, watched_columns);
+	}
 	auto &delete_state = l_state.GetDeleteState(table, tableref, context.client);
 	table.Delete(delete_state, context.client, del_row_ids, update_count);
 
@@ -208,6 +209,9 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 	}
 
 	table.LocalAppend(tableref, context.client, mock_chunk, bound_constraints, del_row_ids, delete_chunk);
+	if (recorded) {
+		MutationRecorder::RecordInsert(context.client, tableref, mock_chunk, watched_columns);
+	}
 	if (return_chunk) {
 		g_state.return_collection.Append(mock_chunk);
 	}

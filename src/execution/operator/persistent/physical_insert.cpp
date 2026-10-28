@@ -263,8 +263,13 @@ static idx_t PerformOnConflictAction(InsertLocalState &lstate, InsertGlobalState
 		append_chunk.data[set_columns[i].index].Reference(update_chunk.data[i]);
 	}
 
-	// Perform the UPDATE on the (global) storage.
+	// Perform the UPDATE on the (global) storage, recorded as the engine performs it (in place, or a delete and
+	// an insert under new row ids).
 	if (!op.update_is_del_and_insert) {
+		vector<PhysicalIndex> old_columns;
+		if (MutationRecorder::UpdateOldColumns(context.client, table, set_columns, old_columns)) {
+			MutationRecorder::RecordUpdate(context.client, table, row_ids, set_columns, update_chunk, old_columns);
+		}
 		if (!op.parallel && op.return_chunk) {
 			gstate.return_collection.Append(append_chunk);
 		}
@@ -279,6 +284,11 @@ static idx_t PerformOnConflictAction(InsertLocalState &lstate, InsertGlobalState
 		return update_chunk.size();
 	}
 
+	vector<PhysicalIndex> watched_columns;
+	const bool recorded = MutationRecorder::WatchedColumns(context.client, table, watched_columns);
+	if (recorded) {
+		MutationRecorder::RecordDelete(context.client, table, row_ids, update_chunk.size(), watched_columns);
+	}
 	if (GLOBAL) {
 		auto &delete_state = lstate.GetDeleteState(data_table, table, context.client);
 		data_table.Delete(delete_state, context.client, row_ids, update_chunk.size());
@@ -291,6 +301,9 @@ static idx_t PerformOnConflictAction(InsertLocalState &lstate, InsertGlobalState
 		gstate.return_collection.Append(append_chunk);
 	}
 	data_table.LocalAppend(table, context.client, append_chunk, op.bound_constraints, row_ids, append_chunk);
+	if (recorded) {
+		MutationRecorder::RecordInsert(context.client, table, append_chunk, watched_columns);
+	}
 	return update_chunk.size();
 }
 
@@ -634,13 +647,9 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 			gstate.return_collection.Append(insert_chunk);
 		}
 		storage.LocalAppend(table, context.client, insert_chunk, bound_constraints);
-		if (MutationRecorder::IsActive(context.client)) {
-			if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
-				vector<PhysicalIndex> watched_columns;
-				if (provider->TryGetWatchedColumns(table, watched_columns)) {
-					MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
-				}
-			}
+		vector<PhysicalIndex> watched_columns;
+		if (MutationRecorder::WatchedColumns(context.client, table, watched_columns)) {
+			MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
 		}
 		if (action_type == OnConflictAction::UPDATE && lstate.update_chunk.size() != 0) {
 			(void)HandleInsertConflicts<true>(table, context, lstate, gstate, lstate.update_chunk, *this);
@@ -676,13 +685,9 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 	if (new_row_group) {
 		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
 	}
-	if (MutationRecorder::IsActive(context.client)) {
-		if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
-			vector<PhysicalIndex> watched_columns;
-			if (provider->TryGetWatchedColumns(table, watched_columns)) {
-				MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
-			}
-		}
+	vector<PhysicalIndex> watched_columns;
+	if (MutationRecorder::WatchedColumns(context.client, table, watched_columns)) {
+		MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

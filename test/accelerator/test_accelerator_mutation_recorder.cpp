@@ -122,3 +122,52 @@ TEST_CASE("MutationRecorder hooks fire on DML when watch provider is registered"
 	REQUIRE(consumer_ptr->events.size() == 4);
 	REQUIRE(consumer_ptr->events[3].kind == TableMutationKind::UPDATE);
 }
+
+TEST_CASE("MutationRecorder records every path a DML statement takes", "[accelerator]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	auto consumer = make_uniq<TestMutationConsumer>();
+	auto *consumer_ptr = consumer.get();
+	con.context->registered_state->Insert("test_mutation_consumer", std::move(consumer));
+	ObjectCache::GetObjectCache(*con.context).Put("accel_state_registry", make_shared_ptr<TestMutationWatchProvider>());
+
+	// The kinds recorded by `sql`, in order.
+	auto kinds = [&](const string &sql) {
+		consumer_ptr->events.clear();
+		REQUIRE_NO_FAIL(con.Query(sql));
+		vector<TableMutationKind> out;
+		for (auto &event : consumer_ptr->events) {
+			out.push_back(event.kind);
+		}
+		return out;
+	};
+	using K = TableMutationKind;
+	const vector<K> del_ins {K::DELETE, K::INSERT};
+
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE keyed(id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE INDEX keyed_w ON keyed(w)"));
+	REQUIRE_NO_FAIL(con.Query("INSERT INTO keyed VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)"));
+
+	SECTION("a delete from a table with a unique index") {
+		REQUIRE(kinds("DELETE FROM keyed WHERE id = 1") == vector<K> {K::DELETE});
+	}
+	SECTION("a delete with RETURNING") {
+		REQUIRE(kinds("DELETE FROM keyed WHERE id = 2 RETURNING id") == vector<K> {K::DELETE});
+	}
+	SECTION("an update of an indexed column runs, and is recorded, as a delete and an insert") {
+		REQUIRE(kinds("UPDATE keyed SET w = 101 WHERE id = 1") == del_ins);
+	}
+	SECTION("an update of an unindexed column is recorded in place") {
+		REQUIRE(kinds("UPDATE keyed SET v = 11 WHERE id = 1") == vector<K> {K::UPDATE});
+	}
+	SECTION("an upsert's update, in place or as a delete and an insert") {
+		REQUIRE(kinds("INSERT INTO keyed VALUES (1, 12, 100) ON CONFLICT DO UPDATE SET v = excluded.v") ==
+		        vector<K> {K::UPDATE});
+		REQUIRE(kinds("INSERT INTO keyed VALUES (1, 12, 102) ON CONFLICT DO UPDATE SET w = excluded.w") == del_ins);
+	}
+	SECTION("an update of a row the same transaction inserted") {
+		REQUIRE(kinds("BEGIN; INSERT INTO keyed VALUES (4, 40, 400); UPDATE keyed SET w = 401 WHERE id = 4; COMMIT") ==
+		        vector<K> {K::INSERT, K::DELETE, K::INSERT});
+	}
+}

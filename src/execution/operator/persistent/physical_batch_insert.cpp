@@ -555,13 +555,9 @@ SinkResultType PhysicalBatchInsert::Sink(ExecutionContext &context, DataChunk &i
 	}
 	// Report the rows to mutation consumers, as PhysicalInsert does (INSERT ... SELECT
 	// with preserved order takes this path).
-	if (MutationRecorder::IsActive(context.client)) {
-		if (auto *provider = MutationWatchProvider::TryGet(context.client)) {
-			vector<PhysicalIndex> watched_columns;
-			if (provider->TryGetWatchedColumns(table, watched_columns)) {
-				MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
-			}
-		}
+	vector<PhysicalIndex> watched_columns;
+	if (MutationRecorder::WatchedColumns(context.client, table, watched_columns)) {
+		MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
