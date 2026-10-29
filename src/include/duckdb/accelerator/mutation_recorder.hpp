@@ -84,6 +84,13 @@ public:
 	                             const vector<PhysicalIndex> &updated_columns, vector<PhysicalIndex> &old_columns);
 	static void Record(ClientContext &context, const TableMutationEvent &event);
 
+	//! Selects the first occurrence of each row id of `row_ids`; returns how many rows that is (`count` when no row id
+	//! repeats). A join-driven UPDATE or DELETE can produce a row id more than once.
+	static idx_t FirstOccurrences(Vector &row_ids, idx_t count, SelectionVector &sel);
+	//! The current values of `columns` of the rows `row_ids`, as the engine's transaction sees them.
+	static void FetchRows(ClientContext &context, TableCatalogEntry &table, Vector &row_ids, idx_t count,
+	                      const vector<PhysicalIndex> &columns, DataChunk &fetch_chunk);
+
 	static void RecordInsert(ClientContext &context, TableCatalogEntry &table, DataChunk &inserted_rows,
 	                         const vector<PhysicalIndex> &projected_columns);
 	static void RecordDelete(ClientContext &context, TableCatalogEntry &table, Vector &row_ids, idx_t count,

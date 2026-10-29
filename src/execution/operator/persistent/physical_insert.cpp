@@ -300,10 +300,11 @@ static idx_t PerformOnConflictAction(InsertLocalState &lstate, InsertGlobalState
 	if (!op.parallel && op.return_chunk) {
 		gstate.return_collection.Append(append_chunk);
 	}
-	data_table.LocalAppend(table, context.client, append_chunk, op.bound_constraints, row_ids, append_chunk);
+	// Recorded before the append: appending can slice the chunk where it crosses a row group boundary.
 	if (recorded) {
 		MutationRecorder::RecordInsert(context.client, table, append_chunk, watched_columns);
 	}
+	data_table.LocalAppend(table, context.client, append_chunk, op.bound_constraints, row_ids, append_chunk);
 	return update_chunk.size();
 }
 
@@ -646,11 +647,12 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 		if (return_chunk) {
 			gstate.return_collection.Append(insert_chunk);
 		}
-		storage.LocalAppend(table, context.client, insert_chunk, bound_constraints);
+		// Recorded before the append: appending can slice the chunk where it crosses a row group boundary.
 		vector<PhysicalIndex> watched_columns;
 		if (MutationRecorder::WatchedColumns(context.client, table, watched_columns)) {
 			MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
 		}
+		storage.LocalAppend(table, context.client, insert_chunk, bound_constraints);
 		if (action_type == OnConflictAction::UPDATE && lstate.update_chunk.size() != 0) {
 			(void)HandleInsertConflicts<true>(table, context, lstate, gstate, lstate.update_chunk, *this);
 			(void)HandleInsertConflicts<false>(table, context, lstate, gstate, lstate.update_chunk, *this);
@@ -681,13 +683,14 @@ SinkResultType PhysicalInsert::Sink(ExecutionContext &context, DataChunk &insert
 
 	auto &optimistic_collection = data_table.GetOptimisticCollection(context.client, lstate.collection_index);
 	auto &collection = *optimistic_collection.collection;
-	auto new_row_group = collection.Append(insert_chunk, lstate.local_append_state);
-	if (new_row_group) {
-		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
-	}
+	// Recorded before the append: appending slices the chunk where it crosses a row group boundary.
 	vector<PhysicalIndex> watched_columns;
 	if (MutationRecorder::WatchedColumns(context.client, table, watched_columns)) {
 		MutationRecorder::RecordInsert(context.client, table, insert_chunk, watched_columns);
+	}
+	auto new_row_group = collection.Append(insert_chunk, lstate.local_append_state);
+	if (new_row_group) {
+		lstate.optimistic_writer->WriteNewRowGroup(optimistic_collection);
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }

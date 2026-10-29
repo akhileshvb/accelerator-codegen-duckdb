@@ -3,6 +3,7 @@
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -47,24 +48,6 @@ void AppendColumns(TableMutationEvent &event, DataChunk &chunk, const vector<Phy
 	}
 }
 
-void FetchOldRows(ClientContext &context, TableCatalogEntry &table, Vector &row_ids, idx_t count,
-                  const vector<PhysicalIndex> &columns, DataChunk &fetch_chunk) {
-	auto &data_table = table.GetStorage();
-	vector<LogicalType> types;
-	vector<StorageIndex> storage_columns;
-	types.reserve(columns.size());
-	storage_columns.reserve(columns.size());
-	for (auto &column : columns) {
-		types.push_back(data_table.GetTypes()[column.index]);
-		storage_columns.emplace_back(column.index);
-	}
-	fetch_chunk.Initialize(Allocator::Get(context), types, count);
-	auto &transaction = DuckTransaction::Get(context, table.catalog);
-	auto fetch_state = ColumnFetchState();
-	fetch_state.allow_vector_scan = true;
-	data_table.Fetch(transaction, fetch_chunk, storage_columns, row_ids, count, fetch_state);
-}
-
 } // namespace
 
 MutationWatchProvider *MutationWatchProvider::TryGet(ClientContext &context) {
@@ -98,6 +81,39 @@ bool MutationRecorder::UpdateOldColumns(ClientContext &context, TableCatalogEntr
 	return provider && provider->TryGetUpdateOldColumns(table, updated_columns, old_columns);
 }
 
+idx_t MutationRecorder::FirstOccurrences(Vector &row_ids, idx_t count, SelectionVector &sel) {
+	row_ids.Flatten(count);
+	auto ids = FlatVector::GetData<row_t>(row_ids);
+	unordered_set<row_t> seen;
+	seen.reserve(count);
+	idx_t unique_count = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (seen.insert(ids[i]).second) {
+			sel.set_index(unique_count++, i);
+		}
+	}
+	return unique_count;
+}
+
+void MutationRecorder::FetchRows(ClientContext &context, TableCatalogEntry &table, Vector &row_ids, idx_t count,
+                                const vector<PhysicalIndex> &columns, DataChunk &fetch_chunk) {
+	row_ids.Flatten(count);
+	auto &data_table = table.GetStorage();
+	vector<LogicalType> types;
+	vector<StorageIndex> storage_columns;
+	types.reserve(columns.size());
+	storage_columns.reserve(columns.size());
+	for (auto &column : columns) {
+		types.push_back(data_table.GetTypes()[column.index]);
+		storage_columns.emplace_back(column.index);
+	}
+	fetch_chunk.Initialize(Allocator::Get(context), types, count);
+	auto &transaction = DuckTransaction::Get(context, table.catalog);
+	auto fetch_state = ColumnFetchState();
+	fetch_state.allow_vector_scan = true;
+	data_table.Fetch(transaction, fetch_chunk, storage_columns, row_ids, count, fetch_state);
+}
+
 void MutationRecorder::Record(ClientContext &context, const TableMutationEvent &event) {
 	for (auto &state : DatabaseCaptureRegistry::Get(context).States(context)) {
 		auto *consumer = dynamic_cast<MutationConsumer *>(state.get());
@@ -124,9 +140,15 @@ void MutationRecorder::RecordDelete(ClientContext &context, TableCatalogEntry &t
 	if (!IsActive(context) || projected_columns.empty() || count == 0) {
 		return;
 	}
+	// A row a join matched more than once is deleted once.
+	SelectionVector first_occurrences(count);
+	const idx_t unique_count = FirstOccurrences(row_ids, count, first_occurrences);
+	Vector unique_ids(row_ids);
+	if (unique_count != count) {
+		unique_ids.Slice(row_ids, first_occurrences, unique_count);
+	}
 	DataChunk fetch_chunk;
-	row_ids.Flatten(count);
-	FetchOldRows(context, table, row_ids, count, projected_columns, fetch_chunk);
+	FetchRows(context, table, unique_ids, unique_count, projected_columns, fetch_chunk);
 	if (fetch_chunk.size() == 0) {
 		return;
 	}
@@ -151,7 +173,7 @@ void MutationRecorder::RecordUpdate(ClientContext &context, TableCatalogEntry &t
 	DataChunk fetched_old;
 	const DataChunk *old_chunk = old_values;
 	if (!old_chunk && !old_value_columns.empty()) {
-		FetchOldRows(context, table, row_ids, count, old_value_columns, fetched_old);
+		FetchRows(context, table, row_ids, count, old_value_columns, fetched_old);
 		old_chunk = &fetched_old;
 	}
 

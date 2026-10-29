@@ -140,10 +140,30 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 		}
 		auto &update_state = l_state.GetUpdateState(table, tableref, context.client);
 		vector<PhysicalIndex> old_columns;
-		if (MutationRecorder::UpdateOldColumns(context.client, tableref, columns, old_columns)) {
+		const bool recorded = MutationRecorder::UpdateOldColumns(context.client, tableref, columns, old_columns);
+		// A row an UPDATE ... FROM matched more than once comes in more than once, and the engine keeps one of the
+		// values. Each row is then recorded once, with the value the engine left in it.
+		SelectionVector first_occurrences(update_chunk.size());
+		const idx_t unique_count =
+		    recorded ? MutationRecorder::FirstOccurrences(row_ids, update_chunk.size(), first_occurrences) : 0;
+		const bool repeated = recorded && unique_count != update_chunk.size();
+		Vector unique_ids(row_ids);
+		DataChunk old_rows;
+		if (repeated) {
+			unique_ids.Slice(row_ids, first_occurrences, unique_count);
+			if (!old_columns.empty()) {
+				MutationRecorder::FetchRows(context.client, tableref, unique_ids, unique_count, old_columns, old_rows);
+			}
+		} else if (recorded) {
 			MutationRecorder::RecordUpdate(context.client, tableref, row_ids, columns, update_chunk, old_columns);
 		}
 		table.Update(update_state, context.client, row_ids, columns, update_chunk);
+		if (repeated) {
+			DataChunk new_rows;
+			MutationRecorder::FetchRows(context.client, tableref, unique_ids, unique_count, columns, new_rows);
+			MutationRecorder::RecordUpdate(context.client, tableref, unique_ids, columns, new_rows, old_columns,
+			                               old_columns.empty() ? nullptr : &old_rows);
+		}
 
 		if (return_chunk) {
 			lock_guard<mutex> glock(g_state.lock);
@@ -208,10 +228,11 @@ SinkResultType PhysicalUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 		mock_chunk.data[columns[i].index].Reference(update_chunk.data[i]);
 	}
 
-	table.LocalAppend(tableref, context.client, mock_chunk, bound_constraints, del_row_ids, delete_chunk);
+	// Recorded before the append: appending can slice the chunk where it crosses a row group boundary.
 	if (recorded) {
 		MutationRecorder::RecordInsert(context.client, tableref, mock_chunk, watched_columns);
 	}
+	table.LocalAppend(tableref, context.client, mock_chunk, bound_constraints, del_row_ids, delete_chunk);
 	if (return_chunk) {
 		g_state.return_collection.Append(mock_chunk);
 	}
